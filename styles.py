@@ -57,21 +57,80 @@ def accent_tokens(settings: dict | None = None) -> dict:
     return ACCENT_COLORS.get(accent_name, ACCENT_COLORS["Blue"])
 
 
+THEME_COLORS = {
+    "Light": {
+        "app_bg": "#f7f8fb",
+        "sidebar_bg": "#f9fafc",
+        "panel_bg": "#ffffff",
+        "content_bg": "#f7f8fb",
+        "card_bg": "transparent",
+        "cover_bg": "#f1f5f9",
+        "control_bg": "#ffffff",
+        "control_hover_bg": None,
+        "border": "#dce1e8",
+        "control_border": "#cfd5de",
+        "separator": "#e2e5ea",
+        "text": "#172033",
+        "text_strong": "#101722",
+        "text_muted": "#667085",
+        "text_meta": "#475467",
+        "disabled_bg": "#eef1f5",
+        "disabled_text": "#8b96a6",
+        "gridline": "#eef1f5",
+        "selection_text": "#172033",
+        "cover_start": "#263a59",
+        "cover_end": "#d6a333",
+    },
+    "Dark": {
+        "app_bg": "#071018",
+        "sidebar_bg": "#0b1620",
+        "panel_bg": "#101b26",
+        "content_bg": "#0b141d",
+        "card_bg": "#0f1a24",
+        "cover_bg": "#172330",
+        "control_bg": "#111d28",
+        "control_hover_bg": "#162635",
+        "border": "#243241",
+        "control_border": "#2c3b4b",
+        "separator": "#23313f",
+        "text": "#e5edf5",
+        "text_strong": "#f7fbff",
+        "text_muted": "#9aa8b6",
+        "text_meta": "#b5c0cc",
+        "disabled_bg": "#182330",
+        "disabled_text": "#657386",
+        "gridline": "#1d2a38",
+        "selection_text": "#071018",
+        "cover_start": "#142233",
+        "cover_end": "#684f1d",
+    },
+}
+
+
+def theme_tokens(settings: dict | None = None) -> dict:
+    theme_name = (settings or {}).get("theme", "System")
+    if theme_name == "System":
+        theme_name = "Light"
+    return THEME_COLORS.get(theme_name, THEME_COLORS["Light"])
+
+
 def build_stylesheet(settings: dict | None = None) -> str:
     accent = accent_tokens(settings)
+    theme = theme_tokens(settings)
+    button_hover_bg = theme["control_hover_bg"] or accent["hover"]
 
     return f"""
 QMainWindow {{
-    background: #f7f8fb;
+    background: {theme["app_bg"]};
 }}
 
 #sidebar {{
-    background: #f9fafc;
-    border-right: 1px solid #dde1e7;
+    background: {theme["sidebar_bg"]};
+    border-right: 1px solid {theme["border"]};
 }}
 
 #sectionLabel {{
-    color: #162033;
+    color: {theme["text"]};
     font-weight: 700;
     margin-top: 8px;
 }}
@@ -86,28 +145,30 @@ QMainWindow {{
 }}
 
 #navText,
-#navCount {{
-    color: #182234;
+#navCount,
+#navText[active="false"],
+#navCount[active="false"] {{
+    color: {theme["text"]};
     font-size: 15px;
 }}
 
-#navActive #navText,
-#navActive #navCount {{
+#navText[active="true"],
+#navCount[active="true"] {{
     color: white;
 }}
 
 #separator {{
-    color: #e2e5ea;
+    color: {theme["separator"]};
     margin: 14px 0;
 }}
 
 QLineEdit,
 QComboBox,
 QPushButton {{
-    background: white;
-    border: 1px solid #cfd5de;
+    background: {theme["control_bg"]};
+    border: 1px solid {theme["control_border"]};
     border-radius: 6px;
-    color: #172033;
+    color: {theme["text"]};
     font-size: 15px;
     min-height: 40px;
     padding: 0 14px;
@@ -118,7 +179,7 @@ QPushButton {{
 }}
 
 QPushButton:hover {{
-    background: {accent["hover"]};
+    background: {button_hover_bg};
     color: {accent["text"]};
 }}
 
@@ -128,9 +189,9 @@ QPushButton:pressed {{
 }}
 
 QPushButton:disabled {{
-    background: #eef1f5;
-    border-color: #d6dbe4;
-    color: #8b96a6;
+    background: {theme["disabled_bg"]};
+    border-color: {theme["border"]};
+    color: {theme["disabled_text"]};
 }}
 
 #toolbarActive {{
@@ -145,11 +206,15 @@ QPushButton:disabled {{
 
 #gameScroll {{
     border: none;
-    background: transparent;
+    background: {theme["content_bg"]};
+}}
+
+#gameScroll QWidget {{
+    background: {theme["content_bg"]};
 }}
 
 #gameCard {{
-    background: transparent;
+    background: {theme["card_bg"]};
     border: 2px solid transparent;
     border-radius: 8px;
     padding: 4px;
@@ -161,27 +226,34 @@ QPushButton:disabled {{
 }}
 
 #cover {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #263a59, stop:1 #d6a333);
-    border: 1px solid #d6dbe4;
+    background: {theme["cover_bg"]};
+    border: 1px solid {theme["border"]};
     border-radius: 6px;
-    color: white;
+    color: {theme["text_muted"]};
     font-size: 24px;
     font-weight: 800;
 }}
 
 #gameTitle {{
-    color: #101722;
+    color: {theme["text_strong"]};
     font-size: 15px;
     font-weight: 700;
 }}
 
 #gameList {{
-    background: white;
-    border: 1px solid #dce1e8;
+    background: {theme["panel_bg"]};
+    alternate-background-color: {theme["panel_bg"]};
+    border: 1px solid {theme["border"]};
     border-radius: 6px;
-    gridline-color: #eef1f5;
+    gridline-color: {theme["gridline"]};
+    color: {theme["text"]};
     selection-background-color: {accent["soft"]};
-    selection-color: #172033;
+    selection-color: {theme["selection_text"]};
+}}
+
+#gameList QWidget {{
+    background: {theme["panel_bg"]};
+    color: {theme["text"]};
 }}
 
 #gameList::item {{
@@ -189,25 +261,42 @@ QPushButton:disabled {{
     padding: 6px;
 }}
 
+#gameList::item:selected {{
+    background: {accent["soft"]};
+    color: {theme["selection_text"]};
+}}
+
+QHeaderView::section {{
+    background: {theme["control_bg"]};
+    color: {theme["text"]};
+    border: 1px solid {theme["border"]};
+    padding: 6px;
+}}
+
+QTableCornerButton::section {{
+    background: {theme["control_bg"]};
+    border: 1px solid {theme["border"]};
+}}
+
 #detailsPanel {{
-    background: #ffffff;
-    border: 1px solid #dce1e8;
+    background: {theme["panel_bg"]};
+    border: 1px solid {theme["border"]};
     border-radius: 6px;
 }}
 
 #detailsTitle {{
-    color: #172033;
+    color: {theme["text"]};
     font-size: 16px;
     font-weight: 800;
 }}
 
 #detailsMeta {{
-    color: #475467;
+    color: {theme["text_meta"]};
     font-size: 13px;
 }}
 
 #detailsPath {{
-    color: #667085;
+    color: {theme["text_muted"]};
     font-size: 12px;
 }}
 
@@ -216,23 +305,23 @@ QPushButton:disabled {{
 }}
 
 #emptyTitle {{
-    color: #172033;
+    color: {theme["text"]};
     font-size: 22px;
     font-weight: 800;
 }}
 
 #emptyDescription {{
-    color: #667085;
+    color: {theme["text_muted"]};
     font-size: 15px;
 }}
 
 #settingsNote {{
-    color: #667085;
+    color: {theme["text_muted"]};
     font-size: 13px;
 }}
 
 #settingsAboutTitle {{
-    color: #172033;
+    color: {theme["text"]};
     font-size: 18px;
     font-weight: 800;
 }}

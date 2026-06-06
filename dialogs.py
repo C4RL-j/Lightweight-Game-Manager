@@ -1,5 +1,7 @@
 import subprocess
+import webbrowser
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -25,7 +27,12 @@ from widgets import HoverButton
 
 
 class GameDialog(QDialog):
-    def __init__(self, parent: QWidget | None = None, game: Game | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        game: Game | None = None,
+        categories: list[str] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.original_game = game
         self.setWindowTitle("Edit Game" if game else "Add Game")
@@ -35,8 +42,10 @@ class GameDialog(QDialog):
         self.title_input = QLineEdit()
         self.title_input.setPlaceholderText("Game title")
 
-        self.category_input = QLineEdit()
-        self.category_input.setPlaceholderText("Action, Shooter, Racing...")
+        self.category_input = QComboBox()
+        self.category_input.setEditable(True)
+        self.category_input.addItems(categories or [])
+        self.category_input.lineEdit().setPlaceholderText("Action, Shooter, Racing...")
 
         self.exe_input = QLineEdit()
         self.exe_input.setPlaceholderText("Select game executable")
@@ -46,7 +55,7 @@ class GameDialog(QDialog):
 
         if game is not None:
             self.title_input.setText(game.title)
-            self.category_input.setText(game.category)
+            self.category_input.setCurrentText(game.category)
             self.exe_input.setText(game.executable)
             self.cover_input.setText(game.cover)
 
@@ -61,10 +70,14 @@ class GameDialog(QDialog):
         cover_button = HoverButton("Browse")
         cover_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon))
         cover_button.clicked.connect(self.browse_cover)
+        search_cover_button = HoverButton("Search Web")
+        search_cover_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView))
+        search_cover_button.clicked.connect(self.search_cover_web)
 
         cover_row = QHBoxLayout()
         cover_row.addWidget(self.cover_input, 1)
         cover_row.addWidget(cover_button)
+        cover_row.addWidget(search_cover_button)
 
         form = QFormLayout()
         form.addRow("Title", self.title_input)
@@ -101,7 +114,7 @@ class GameDialog(QDialog):
     def game(self) -> Game:
         return Game(
             title=self.title_input.text().strip(),
-            category=self.category_input.text().strip() or "Uncategorized",
+            category=self.category_input.currentText().strip() or "Uncategorized",
             executable=self.exe_input.text().strip(),
             cover=self.cover_input.text().strip(),
             last_played=self.original_game.last_played if self.original_game else "",
@@ -117,6 +130,15 @@ class GameDialog(QDialog):
         )
         if cover:
             self.cover_input.setText(cover)
+
+    def search_cover_web(self) -> None:
+        title = self.title_input.text().strip()
+        if not title:
+            QMessageBox.information(self, "Search Web", "Enter a game title first.")
+            return
+
+        query = quote_plus(f"{title} game cover image")
+        webbrowser.open(f"https://www.google.com/search?tbm=isch&q={query}")
 
     def accept(self) -> None:
         if not self.title_input.text().strip() or not self.exe_input.text().strip():
@@ -139,6 +161,10 @@ class SettingsDialog(QDialog):
         self.accent_combo = QComboBox()
         self.accent_combo.addItems(["Blue", "Purple", "Green", "Orange", "Red"])
         self.accent_combo.setCurrentText(settings.get("accent_color", "Blue"))
+
+        self.cover_size_combo = QComboBox()
+        self.cover_size_combo.addItems(["Small", "Medium", "Large"])
+        self.cover_size_combo.setCurrentText(settings.get("cover_size", "Medium"))
 
         self.animations_checkbox = QCheckBox("Show animations")
         self.animations_checkbox.setChecked(settings.get("show_animations", True))
@@ -202,6 +228,7 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.addRow("Theme", self.theme_combo)
         form.addRow("Accent color", self.accent_combo)
+        form.addRow("Cover size", self.cover_size_combo)
         form.addRow("Animations", self.animations_checkbox)
 
         note = QLabel("Appearance values are saved now. Full live theme changes will be added in the appearance feature pass.")
@@ -250,5 +277,6 @@ class SettingsDialog(QDialog):
         return {
             "theme": self.theme_combo.currentText(),
             "accent_color": self.accent_combo.currentText(),
+            "cover_size": self.cover_size_combo.currentText(),
             "show_animations": self.animations_checkbox.isChecked(),
         }

@@ -30,7 +30,7 @@ from models import Game
 from storage import load_games, load_settings, save_games, save_settings
 from styles import build_stylesheet
 from utils import build_app_icon, format_last_played
-from widgets import GameGrid, GameList, HoverButton, NavRow
+from widgets import GameCard, GameGrid, GameList, HoverButton, NavRow
 
 
 FILTER_SENTINEL = object()
@@ -43,6 +43,7 @@ class MainWindow(QMainWindow):
         self.settings = load_settings()
         HoverButton.animations_enabled = self.settings.get("show_animations", True)
         HoverButton.accent_color = self.settings.get("accent_color", "Blue")
+        GameCard.set_cover_size(self.settings.get("cover_size", "Medium"))
         self.selected_game: Game | None = None
         self.active_library_filter = "all"
         self.active_category: str | None = None
@@ -196,10 +197,13 @@ class MainWindow(QMainWindow):
 
         label = QLabel(text)
         label.setObjectName("navText")
+        label.setProperty("active", active)
         if count_label is None:
             count_label = QLabel(count)
         count_label.setObjectName("navCount")
+        count_label.setProperty("active", active)
         count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.nav_labels = [label, count_label]
 
         layout.addWidget(label, 1)
         layout.addWidget(count_label)
@@ -507,7 +511,12 @@ class MainWindow(QMainWindow):
     def refresh_filter_rows(self) -> None:
         active_key = self.active_filter_key()
         for filter_key, row in self.filter_rows.items():
-            row.setObjectName("navActive" if filter_key == active_key else "navRow")
+            is_active = filter_key == active_key
+            row.setObjectName("navActive" if is_active else "navRow")
+            for label in getattr(row, "nav_labels", []):
+                label.setProperty("active", is_active)
+                label.style().unpolish(label)
+                label.style().polish(label)
             row.style().unpolish(row)
             row.style().polish(row)
 
@@ -618,7 +627,7 @@ class MainWindow(QMainWindow):
             self.remove_selected_game()
 
     def add_game(self) -> None:
-        dialog = GameDialog(self)
+        dialog = GameDialog(self, categories=self.categories())
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
@@ -650,8 +659,10 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.setStyleSheet(build_stylesheet(self.settings))
         HoverButton.accent_color = self.settings.get("accent_color", "Blue")
+        GameCard.set_cover_size(self.settings.get("cover_size", "Medium"))
         self.style().unpolish(self)
         self.style().polish(self)
+        self.refresh_library_view()
 
     def reload_library(self) -> None:
         self.games = load_games()
@@ -665,7 +676,7 @@ class MainWindow(QMainWindow):
             return
 
         selected_index = self.games.index(self.selected_game)
-        dialog = GameDialog(self, self.selected_game)
+        dialog = GameDialog(self, self.selected_game, categories=self.categories())
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 

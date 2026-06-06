@@ -1,7 +1,14 @@
+import sys
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+
+
+def resource_path(relative_path: str) -> Path:
+    base_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base_path / relative_path
 
 
 def format_last_played(value: str) -> str:
@@ -17,6 +24,10 @@ def format_last_played(value: str) -> str:
 
 
 def build_app_icon() -> QIcon:
+    asset_icon = resource_path("assets/app_icon.png")
+    if asset_icon.exists():
+        return QIcon(str(asset_icon))
+
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)
 

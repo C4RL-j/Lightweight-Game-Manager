@@ -1,8 +1,9 @@
 from pathlib import Path
 
-from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+from PySide6.QtCore import QFileInfo, Property, QEasingCurve, QPropertyAnimation, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QFileIconProvider,
     QFrame,
     QGridLayout,
     QLabel,
@@ -18,14 +19,33 @@ from models import Game
 from utils import format_last_played
 
 
-CARD_WIDTH = 220
 CARD_SPACING = 26
+
+COVER_SIZES = {
+    "Small": (120, 165),
+    "Medium": (150, 205),
+    "Large": (180, 245),
+}
+
+ICON_PROVIDER = QFileIconProvider()
+
+
+def executable_icon(path: str) -> QIcon:
+    if not path or not Path(path).exists():
+        return QIcon()
+    return ICON_PROVIDER.icon(QFileInfo(path))
 
 
 class GameCard(QFrame):
     clicked = Signal(object)
     double_clicked = Signal(object)
     context_requested = Signal(object, object)
+    cover_width = COVER_SIZES["Medium"][0]
+    cover_height = COVER_SIZES["Medium"][1]
+
+    @classmethod
+    def set_cover_size(cls, size_name: str) -> None:
+        cls.cover_width, cls.cover_height = COVER_SIZES.get(size_name, COVER_SIZES["Medium"])
 
     def __init__(self, game: Game) -> None:
         super().__init__()
@@ -51,7 +71,7 @@ class GameCard(QFrame):
         cover = QLabel(game.category)
         cover.setObjectName("cover")
         cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        cover.setFixedSize(CARD_WIDTH, 300)
+        cover.setFixedSize(self.cover_width, self.cover_height)
 
         if game.cover and Path(game.cover).exists():
             pixmap = QPixmap(game.cover)
@@ -238,7 +258,7 @@ class GameGrid(QWidget):
 
     def column_count(self) -> int:
         available_width = max(1, self.width())
-        return max(1, available_width // (CARD_WIDTH + CARD_SPACING))
+        return max(1, available_width // (GameCard.cover_width + CARD_SPACING))
 
     def reflow(self, columns: int) -> None:
         if columns == self.current_columns:
@@ -271,15 +291,16 @@ class GameList(QTableWidget):
     game_context_requested = Signal(object, object)
 
     def __init__(self, games: list[Game]) -> None:
-        super().__init__(0, 5)
+        super().__init__(0, 6)
         self.games: list[Game] = []
         self.setObjectName("gameList")
-        self.setHorizontalHeaderLabels(["Favorite", "Title", "Category", "Last Played", "Executable"])
+        self.setHorizontalHeaderLabels(["", "Favorite", "Title", "Category", "Last Played", "Executable"])
         self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.verticalHeader().setVisible(False)
         self.horizontalHeader().setStretchLastSection(True)
+        self.setIconSize(QSize(24, 24))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.itemSelectionChanged.connect(self.emit_selected_game)
         self.itemDoubleClicked.connect(self.emit_double_clicked_game)
@@ -292,13 +313,23 @@ class GameList(QTableWidget):
         self.setRowCount(len(games))
 
         for row, game in enumerate(games):
-            self.setItem(row, 0, QTableWidgetItem("Yes" if game.favorite else ""))
-            self.setItem(row, 1, QTableWidgetItem(game.title))
-            self.setItem(row, 2, QTableWidgetItem(game.category))
-            self.setItem(row, 3, QTableWidgetItem(format_last_played(game.last_played)))
-            self.setItem(row, 4, QTableWidgetItem(game.executable))
+            icon_item = QTableWidgetItem()
+            icon_item.setIcon(executable_icon(game.executable))
+
+            title_item = QTableWidgetItem(game.title)
+            title_font = QFont()
+            title_font.setBold(True)
+            title_item.setFont(title_font)
+
+            self.setItem(row, 0, icon_item)
+            self.setItem(row, 1, QTableWidgetItem("Yes" if game.favorite else ""))
+            self.setItem(row, 2, title_item)
+            self.setItem(row, 3, QTableWidgetItem(game.category))
+            self.setItem(row, 4, QTableWidgetItem(format_last_played(game.last_played)))
+            self.setItem(row, 5, QTableWidgetItem(game.executable))
 
         self.resizeColumnsToContents()
+        self.setColumnWidth(0, 34)
         self.blockSignals(False)
 
     def select_game(self, game: Game) -> None:

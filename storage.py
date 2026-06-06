@@ -13,6 +13,7 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 DEFAULT_SETTINGS = {
     "theme": "System",
     "accent_color": "Blue",
+    "cover_size": "Medium",
     "show_animations": True,
 }
 

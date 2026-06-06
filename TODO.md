@@ -166,6 +166,20 @@ Implementation notes:
 - Make animation setting control hover/button animations.
 - Use fallback cover image when a game has no cover path.
 
+## Future Feature: Integrated Cover Search
+
+Status: Version 1 implemented as a `Search Web` shortcut in Add/Edit dialog.
+
+- Current behavior:
+  - Uses the game title.
+  - Opens default browser to Google Images search for cover art.
+  - User can download an image manually and use Browse to select it.
+- Future integrated version:
+  - Use a proper game cover API such as SteamGridDB, RAWG, IGDB, or GiantBomb.
+  - Show results inside the app.
+  - Save selected image locally to `data/covers/`.
+  - Set the saved local path as the game cover.
+
 ### Appearance Functionality Order
 
 Follow this order when making Appearance settings functional:
@@ -177,7 +191,14 @@ Follow this order when making Appearance settings functional:
    - Already basic-functional.
    - Improve if needed so it applies instantly and consistently across all animated UI.
 3. Theme support
+   - Status: Implemented v1.
    - Light/Dark/System.
    - Bigger pass because the stylesheet needs theme-aware color tokens.
+   - System currently maps to Light.
 4. Cover size
+   - Status: Implemented.
    - Small/Medium/Large affects grid card and cover dimensions.
+   - Current presets:
+     - Small: 120 x 165
+     - Medium: 150 x 205
+     - Large: 180 x 245
