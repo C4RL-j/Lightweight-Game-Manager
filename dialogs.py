@@ -1,5 +1,6 @@
 import subprocess
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -22,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from models import Game
-from storage import DATA_DIR, LIBRARY_FILE
+from storage import DATA_DIR, LIBRARY_FILE, export_backup, import_backup
 from widgets import HoverButton
 
 
@@ -45,7 +46,7 @@ class GameDialog(QDialog):
         self.category_input = QComboBox()
         self.category_input.setEditable(True)
         self.category_input.addItems(categories or [])
-        self.category_input.lineEdit().setPlaceholderText("Action, Shooter, Racing...")
+        self.category_input.lineEdit().setPlaceholderText("Action, Strategy, Simulation...")
 
         self.exe_input = QLineEdit()
         self.exe_input.setPlaceholderText("Select game executable")
@@ -53,11 +54,18 @@ class GameDialog(QDialog):
         self.cover_input = QLineEdit()
         self.cover_input.setPlaceholderText("Optional cover image")
 
+        self.launch_args_input = QLineEdit()
+        self.launch_args_input.setPlaceholderText("-fullscreen, -windowed, --skip-launcher...")
+
+        self.run_as_admin_checkbox = QCheckBox("Run as administrator")
+
         if game is not None:
             self.title_input.setText(game.title)
             self.category_input.setCurrentText(game.category)
             self.exe_input.setText(game.executable)
             self.cover_input.setText(game.cover)
+            self.launch_args_input.setText(game.launch_args)
+            self.run_as_admin_checkbox.setChecked(game.run_as_admin)
 
         browse_button = HoverButton("Browse")
         browse_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
@@ -84,6 +92,8 @@ class GameDialog(QDialog):
         form.addRow("Category", self.category_input)
         form.addRow("Executable", exe_row)
         form.addRow("Cover", cover_row)
+        form.addRow("Launch arguments", self.launch_args_input)
+        form.addRow("Admin launch", self.run_as_admin_checkbox)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Save
@@ -119,6 +129,8 @@ class GameDialog(QDialog):
             cover=self.cover_input.text().strip(),
             last_played=self.original_game.last_played if self.original_game else "",
             favorite=self.original_game.favorite if self.original_game else False,
+            launch_args=self.launch_args_input.text().strip(),
+            run_as_admin=self.run_as_admin_checkbox.isChecked(),
         )
 
     def browse_cover(self) -> None:
@@ -153,6 +165,7 @@ class SettingsDialog(QDialog):
         self.setMinimumSize(620, 420)
         self.should_open_data_folder = False
         self.should_reload_library = False
+        self.imported_backup = False
 
         self.theme_combo = QComboBox()
         self.theme_combo.addItems(["System", "Light", "Dark"])
@@ -163,11 +176,8 @@ class SettingsDialog(QDialog):
         self.accent_combo.setCurrentText(settings.get("accent_color", "Blue"))
 
         self.cover_size_combo = QComboBox()
-        self.cover_size_combo.addItems(["Small", "Medium", "Large"])
+        self.cover_size_combo.addItems(["Compact", "Small", "Medium", "Large"])
         self.cover_size_combo.setCurrentText(settings.get("cover_size", "Medium"))
-
-        self.animations_checkbox = QCheckBox("Show animations")
-        self.animations_checkbox.setChecked(settings.get("show_animations", True))
 
         tabs = QTabWidget()
         tabs.addTab(self.build_library_tab(), "Library")
@@ -204,9 +214,17 @@ class SettingsDialog(QDialog):
         reload_library_button = HoverButton("Reload Library")
         reload_library_button.clicked.connect(self.request_reload_library)
 
+        export_backup_button = HoverButton("Export Backup")
+        export_backup_button.clicked.connect(self.export_library_backup)
+
+        import_backup_button = HoverButton("Import Backup")
+        import_backup_button.clicked.connect(self.import_library_backup)
+
         actions = QHBoxLayout()
         actions.addWidget(open_data_folder_button)
         actions.addWidget(reload_library_button)
+        actions.addWidget(export_backup_button)
+        actions.addWidget(import_backup_button)
         actions.addStretch()
 
         form = QFormLayout()
@@ -229,7 +247,6 @@ class SettingsDialog(QDialog):
         form.addRow("Theme", self.theme_combo)
         form.addRow("Accent color", self.accent_combo)
         form.addRow("Cover size", self.cover_size_combo)
-        form.addRow("Animations", self.animations_checkbox)
 
         note = QLabel("Appearance values are saved now. Full live theme changes will be added in the appearance feature pass.")
         note.setWordWrap(True)
@@ -249,7 +266,7 @@ class SettingsDialog(QDialog):
 
         title = QLabel("Lightweight Game Manager")
         title.setObjectName("settingsAboutTitle")
-        version = QLabel("Version 0.1")
+        version = QLabel("Version 0.2.0")
         description = QLabel("A lightweight desktop game library manager built with Python and PySide6.")
         description.setWordWrap(True)
 
@@ -273,10 +290,63 @@ class SettingsDialog(QDialog):
         self.should_reload_library = True
         self.accept()
 
+    def export_library_backup(self) -> None:
+        default_name = f"LightweightGameManager-backup-{datetime.now():%Y%m%d-%H%M%S}.zip"
+        destination, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Library Backup",
+            str(Path.home() / default_name),
+            "Zip Files (*.zip)",
+        )
+        if not destination:
+            return
+
+        destination_path = Path(destination)
+        if destination_path.suffix.lower() != ".zip":
+            destination_path = destination_path.with_suffix(".zip")
+
+        try:
+            export_backup(destination_path)
+        except OSError as error:
+            QMessageBox.critical(self, "Export Backup", f"Could not export backup:\n{error}")
+            return
+
+        QMessageBox.information(self, "Export Backup", f"Backup exported:\n{destination_path}")
+
+    def import_library_backup(self) -> None:
+        source, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Library Backup",
+            str(Path.home()),
+            "Zip Files (*.zip);;All Files (*.*)",
+        )
+        if not source:
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "Import Backup",
+            "Importing a backup will replace the current library and settings. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            import_backup(Path(source))
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Import Backup", f"Could not import backup:\n{error}")
+            return
+
+        self.should_reload_library = True
+        self.imported_backup = True
+        QMessageBox.information(self, "Import Backup", "Backup imported. The library will reload now.")
+        self.accept()
+
     def settings(self) -> dict:
         return {
             "theme": self.theme_combo.currentText(),
             "accent_color": self.accent_combo.currentText(),
             "cover_size": self.cover_size_combo.currentText(),
-            "show_animations": self.animations_checkbox.isChecked(),
         }

@@ -1,6 +1,8 @@
 # Lightweight Game Manager
 
-Desktop game library manager prototype built with Python and PySide6.
+Desktop game library manager built with Python and PySide6.
+
+Current version: `0.2.0`
 
 ## Run
 
@@ -33,15 +35,20 @@ Distribute the whole `dist\LightweightGameManager` folder, not only the `.exe`, 
 - Name and recently added sorting
 - Recently Played filter and Last Played sorting
 - Favorites filter and favorite toggle
+- Category rename and remove actions
 - Context-aware empty states
 - Selected game details strip
 - Double-click to launch games
 - Basic right-click context menu
 - Open selected game folder from context menu
+- Change, open, and remove game covers from context menu
+- Per-game launch arguments
+- Optional per-game run as administrator setting
+- Backup export/import from Settings > Library
 - Settings dialog with Library, Appearance, and About tabs
 - Live accent color setting
 - Light/Dark/System theme setting
-- Live cover size setting for grid cards
+- Live cover size setting for grid cards, including Compact mode
 - Add Game dialog for selecting a `.exe`
 - Editable category dropdown in Add/Edit dialog
 - Web search shortcut for cover images
@@ -64,5 +71,6 @@ Distribute the whole `dist\LightweightGameManager` folder, not only the `.exe`, 
 - `utils.py` - shared helpers
 - `styles.py` - Qt stylesheet
 - `assets/app_icon.png` - app window icon
+- `assets/gear.png` - settings gear icon
 - `build.ps1` - PyInstaller build script
 - `Lightweight Game Manager.spec` - PyInstaller build configuration

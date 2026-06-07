@@ -1,6 +1,7 @@
 import json
 from dataclasses import asdict
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from models import DEFAULT_GAMES, Game
 
@@ -9,12 +10,17 @@ APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = APP_DIR / "data"
 LIBRARY_FILE = DATA_DIR / "games.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
+BACKUP_FILES = {
+    "games.json": LIBRARY_FILE,
+    "settings.json": SETTINGS_FILE,
+}
 
 DEFAULT_SETTINGS = {
     "theme": "System",
     "accent_color": "Blue",
     "cover_size": "Medium",
     "show_animations": True,
+    "hidden_categories": [],
 }
 
 
@@ -34,6 +40,8 @@ def load_games() -> list[Game]:
             cover=item.get("cover", ""),
             last_played=item.get("last_played", ""),
             favorite=item.get("favorite", False),
+            launch_args=item.get("launch_args", ""),
+            run_as_admin=item.get("run_as_admin", False),
         )
         for item in raw_games
     ]
@@ -60,3 +68,23 @@ def save_settings(settings: dict) -> None:
     DATA_DIR.mkdir(exist_ok=True)
     with SETTINGS_FILE.open("w", encoding="utf-8") as file:
         json.dump(DEFAULT_SETTINGS | settings, file, indent=2)
+
+
+def export_backup(destination: Path) -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    with ZipFile(destination, "w", compression=ZIP_DEFLATED) as backup:
+        for archive_name, source_path in BACKUP_FILES.items():
+            if source_path.exists():
+                backup.write(source_path, archive_name)
+
+
+def import_backup(source: Path) -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    try:
+        with ZipFile(source, "r") as backup:
+            names = set(backup.namelist())
+            for archive_name, destination_path in BACKUP_FILES.items():
+                if archive_name in names:
+                    destination_path.write_bytes(backup.read(archive_name))
+    except BadZipFile as error:
+        raise ValueError("Selected file is not a valid backup zip.") from error

@@ -1,3 +1,6 @@
+from utils import system_theme_name
+
+
 ACCENT_COLORS = {
     "Blue": {
         "main": "#2377b9",
@@ -110,7 +113,7 @@ THEME_COLORS = {
 def theme_tokens(settings: dict | None = None) -> dict:
     theme_name = (settings or {}).get("theme", "System")
     if theme_name == "System":
-        theme_name = "Light"
+        theme_name = system_theme_name()
     return THEME_COLORS.get(theme_name, THEME_COLORS["Light"])
 
 
@@ -155,6 +158,10 @@ QMainWindow {{
 #navText[active="true"],
 #navCount[active="true"] {{
     color: white;
+}}
+
+#navText[compact="true"] {{
+    font-size: 12px;
 }}
 
 #separator {{
@@ -217,7 +224,6 @@ QPushButton:disabled {{
     background: {theme["card_bg"]};
     border: 2px solid transparent;
     border-radius: 8px;
-    padding: 4px;
 }}
 
 #gameCard[selected="true"] {{
@@ -227,11 +233,25 @@ QPushButton:disabled {{
 
 #cover {{
     background: {theme["cover_bg"]};
-    border: 1px solid {theme["border"]};
+    border: 2px solid {accent["border"]};
     border-radius: 6px;
     color: {theme["text_muted"]};
-    font-size: 24px;
-    font-weight: 800;
+}}
+
+#cover[placeholder="true"] {{
+    background: {accent["soft"]};
+    border-color: {accent["border"]};
+    color: {accent["text"]};
+}}
+
+#cover[placeholder="true"][selected="true"] {{
+    background: {accent["hover_active"]};
+    border-color: {accent["main"]};
+    color: {accent["dark"]};
+}}
+
+#cover[placeholder="false"][selected="true"] {{
+    border-color: {accent["main"]};
 }}
 
 #gameTitle {{

@@ -1,13 +1,14 @@
 from pathlib import Path
 
-from PySide6.QtCore import QFileInfo, Property, QEasingCurve, QPropertyAnimation, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QFileInfo, Property, QEasingCurve, QPropertyAnimation, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFileIconProvider,
     QFrame,
     QGridLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
@@ -20,8 +21,11 @@ from utils import format_last_played
 
 
 CARD_SPACING = 26
+CARD_INNER_MARGIN = 8
+CARD_FRAME_EXTRA_WIDTH = CARD_INNER_MARGIN * 2
 
 COVER_SIZES = {
+    "Compact": (95, 130),
     "Small": (120, 165),
     "Medium": (150, 205),
     "Large": (180, 245),
@@ -47,36 +51,46 @@ class GameCard(QFrame):
     def set_cover_size(cls, size_name: str) -> None:
         cls.cover_width, cls.cover_height = COVER_SIZES.get(size_name, COVER_SIZES["Medium"])
 
+    @classmethod
+    def card_width(cls) -> int:
+        return cls.cover_width + CARD_FRAME_EXTRA_WIDTH
+
     def __init__(self, game: Game) -> None:
         super().__init__()
         self.game = game
         self.setObjectName("gameCard")
+        self.setFixedWidth(self.card_width())
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        cover = self.build_cover(game)
+        self.cover = self.build_cover(game)
 
         title_label = QLabel(game.title)
         title_label.setObjectName("gameTitle")
         title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title_label.setWordWrap(True)
+        title_label.setFixedWidth(self.cover_width)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(CARD_INNER_MARGIN, CARD_INNER_MARGIN, CARD_INNER_MARGIN, CARD_INNER_MARGIN)
         layout.setSpacing(10)
-        layout.addWidget(cover)
+        layout.addWidget(self.cover)
         layout.addWidget(title_label)
 
     def build_cover(self, game: Game) -> QLabel:
-        cover = QLabel(game.category)
+        cover = QLabel(self.cover_placeholder_text(game.category))
         cover.setObjectName("cover")
+        cover.setProperty("placeholder", True)
+        cover.setProperty("selected", False)
         cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cover.setWordWrap(True)
         cover.setFixedSize(self.cover_width, self.cover_height)
 
         if game.cover and Path(game.cover).exists():
             pixmap = QPixmap(game.cover)
             if not pixmap.isNull():
                 cover.setText("")
+                cover.setProperty("placeholder", False)
                 cover.setPixmap(
                     pixmap.scaled(
                         cover.size(),
@@ -85,7 +99,40 @@ class GameCard(QFrame):
                     )
                 )
 
+        if cover.property("placeholder"):
+            self.fit_cover_placeholder_text(cover)
+
         return cover
+
+    def cover_placeholder_text(self, category: str) -> str:
+        text = category.strip() or "Uncategorized"
+        if text == "Uncategorized":
+            return "Un-\ncategorized"
+        return text
+
+    def fit_cover_placeholder_text(self, cover: QLabel) -> None:
+        text = cover.text().strip()
+        if not text:
+            return
+
+        font = cover.font()
+        available = QRect(0, 0, max(1, cover.width() - 18), max(1, cover.height() - 18))
+        flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
+
+        for point_size in range(24, 8, -1):
+            test_font = QFont(font)
+            test_font.setPointSize(point_size)
+            test_font.setBold(True)
+            metrics = QFontMetrics(test_font)
+            bounds = metrics.boundingRect(available, flags, text)
+            if bounds.width() <= available.width() and bounds.height() <= available.height():
+                cover.setFont(test_font)
+                return
+
+        fallback_font = QFont(font)
+        fallback_font.setPointSize(9)
+        fallback_font.setBold(True)
+        cover.setFont(fallback_font)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -103,6 +150,9 @@ class GameCard(QFrame):
 
     def set_selected(self, selected: bool) -> None:
         self.setProperty("selected", selected)
+        self.cover.setProperty("selected", selected)
+        self.cover.style().unpolish(self.cover)
+        self.cover.style().polish(self.cover)
         self.style().unpolish(self)
         self.style().polish(self)
 
@@ -110,14 +160,65 @@ class GameCard(QFrame):
 class NavRow(QFrame):
     clicked = Signal()
 
-    def __init__(self) -> None:
+    def __init__(self, animated_hover: bool = False) -> None:
         super().__init__()
+        self.animated_hover = animated_hover
+        self._border_progress = 0.0
+        self.animation = QPropertyAnimation(self, b"borderProgress", self)
+        self.animation.setDuration(150)
+        self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def enterEvent(self, event) -> None:
+        if self.animated_hover:
+            self.animate_border(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self.animated_hover:
+            self.animate_border(0.0)
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         super().mousePressEvent(event)
+
+    def animate_border(self, progress: float) -> None:
+        if not HoverButton.animations_enabled:
+            self.borderProgress = progress
+            return
+
+        self.animation.stop()
+        self.animation.setStartValue(self.borderProgress)
+        self.animation.setEndValue(progress)
+        self.animation.start()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self.animated_hover or self._border_progress <= 0:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        from styles import accent_tokens
+
+        color = QColor(accent_tokens({"accent_color": HoverButton.accent_color})["main"])
+        color.setAlphaF(0.25 + (0.55 * self._border_progress))
+        inset = 8.0 - (5.5 * self._border_progress)
+        rect = self.rect().adjusted(int(inset), int(inset), -int(inset), -int(inset))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(color, 2))
+        painter.drawRoundedRect(rect, 6, 6)
+
+    def get_border_progress(self) -> float:
+        return self._border_progress
+
+    def set_border_progress(self, value: float) -> None:
+        self._border_progress = max(0.0, min(1.0, value))
+        self.update()
+
+    borderProgress = Property(float, get_border_progress, set_border_progress)
 
 
 class HoverButton(QPushButton):
@@ -219,6 +320,12 @@ class GameGrid(QWidget):
         self.grid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.set_games(games)
 
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, 0)
+
+    def sizeHint(self) -> QSize:
+        return QSize(0, 0)
+
     def set_games(self, games: list[Game]) -> None:
         while self.grid.count():
             item = self.grid.takeAt(0)
@@ -257,8 +364,10 @@ class GameGrid(QWidget):
         super().resizeEvent(event)
 
     def column_count(self) -> int:
-        available_width = max(1, self.width())
-        return max(1, available_width // (GameCard.cover_width + CARD_SPACING))
+        margins = self.grid.contentsMargins()
+        available_width = max(1, self.width() - margins.left() - margins.right())
+        card_width = GameCard.card_width()
+        return max(1, (available_width + CARD_SPACING) // (card_width + CARD_SPACING))
 
     def reflow(self, columns: int) -> None:
         if columns == self.current_columns:
@@ -283,6 +392,30 @@ class GameGrid(QWidget):
         self.grid.setColumnStretch(columns, 1)
         self.grid.setRowStretch((len(self.cards) // columns) + 1, 1)
         self.current_columns = columns
+
+
+class GameGridScrollArea(QScrollArea):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+    def setWidget(self, widget: QWidget) -> None:
+        super().setWidget(widget)
+        self.sync_grid_width()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.sync_grid_width()
+
+    def sync_grid_width(self) -> None:
+        grid = self.widget()
+        if not isinstance(grid, GameGrid):
+            return
+
+        grid.setFixedWidth(max(1, self.viewport().width()))
+        grid.reflow(grid.column_count())
 
 
 class GameList(QTableWidget):

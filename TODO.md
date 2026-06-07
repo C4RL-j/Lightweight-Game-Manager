@@ -116,9 +116,18 @@ Current build output:
 
 Future installer pass:
 
-- Create a true installer using Inno Setup or NSIS.
+- Create a true wizard setup installer, preferably with Inno Setup.
+- Before making the installer, run a release-ready portable build checklist:
+  - Rebuild the latest code into `dist/LightweightGameManager`.
+  - Confirm `assets/app_icon.png` and `assets/gear.png` are included.
+  - Confirm the app opens from the `dist` folder.
+  - Confirm data path behavior is correct for users.
+  - Do not accidentally ship personal `data/games.json` paths.
+- Installer should package the full PyInstaller output folder.
 - Installer should create Start Menu/Desktop shortcuts.
-- Installer should install the full PyInstaller output folder.
+- Installer should include uninstall support.
+- Installer output target:
+  - `LightweightGameManagerSetup-0.1.0.exe`
 
 ## Future Feature: Appearance Settings
 
@@ -154,7 +163,6 @@ Planned controls:
   - Arial
   - Calibri
   - Verdana
-- Show animations toggle
 - Use custom cover for missing images toggle
 - Fallback cover image picker with preview and Choose Image button
 
@@ -163,7 +171,6 @@ Implementation notes:
 - Add persistent app settings storage, likely `data/settings.json`.
 - Move theme/accent values into generated stylesheet helpers.
 - Make cover-size settings affect grid card dimensions.
-- Make animation setting control hover/button animations.
 - Use fallback cover image when a game has no cover path.
 
 ## Future Feature: Integrated Cover Search
@@ -180,6 +187,33 @@ Status: Version 1 implemented as a `Search Web` shortcut in Add/Edit dialog.
   - Save selected image locally to `data/covers/`.
   - Set the saved local path as the game cover.
 
+## Recommended Next Features
+
+Keep these in mind for future feature work:
+
+1. Rename Category
+   - Right-click category > Rename Category.
+   - Rename all games using that category.
+   - Natural partner to the implemented Remove Category action.
+2. Custom Launch Options
+   - Status: Implemented basic version.
+   - Per-game launch arguments.
+   - Optional "run as administrator always" setting.
+   - Useful for games that require UAC or special launch flags.
+3. Backup / Export Library
+   - Status: Implemented basic zip export/import in Settings > Library.
+   - Export `games.json`, `settings.json`, and later local covers.
+   - Import backup into a fresh install.
+   - Helps keep safe versions before future app changes.
+4. Better Cover Management
+   - Status: Implemented basic right-click actions.
+   - Right-click game > Change Cover.
+   - Add Remove Cover / Open Cover actions.
+   - Faster than opening Edit Game for cover-only changes.
+5. Game Notes
+   - Add notes to selected game details.
+   - Useful for install notes, mod notes, server/account reminders, or personal tags.
+
 ### Appearance Functionality Order
 
 Follow this order when making Appearance settings functional:
@@ -187,18 +221,16 @@ Follow this order when making Appearance settings functional:
 1. Accent color applies live
    - Status: Implemented.
    - Blue/Purple/Green/Orange/Red affects selected sidebar, selected cards, active buttons, and hover border.
-2. Show animations
-   - Already basic-functional.
-   - Improve if needed so it applies instantly and consistently across all animated UI.
-3. Theme support
+2. Theme support
    - Status: Implemented v1.
    - Light/Dark/System.
    - Bigger pass because the stylesheet needs theme-aware color tokens.
-   - System currently maps to Light.
-4. Cover size
+   - System detects the Windows app theme when the app starts or settings are applied.
+3. Cover size
    - Status: Implemented.
-   - Small/Medium/Large affects grid card and cover dimensions.
+   - Compact/Small/Medium/Large affects grid card and cover dimensions.
    - Current presets:
+     - Compact: 95 x 130
      - Small: 120 x 165
      - Medium: 150 x 205
      - Large: 180 x 245

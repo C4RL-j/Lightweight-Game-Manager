@@ -1,22 +1,25 @@
 import ctypes
+import shlex
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QStyle,
     QStackedWidget,
@@ -29,11 +32,35 @@ from dialogs import GameDialog, SettingsDialog
 from models import Game
 from storage import load_games, load_settings, save_games, save_settings
 from styles import build_stylesheet
-from utils import build_app_icon, format_last_played
-from widgets import GameCard, GameGrid, GameList, HoverButton, NavRow
+from utils import build_app_icon, build_gear_icon, build_heart_icon, format_last_played, tinted_icon
+from widgets import GameCard, GameGrid, GameGridScrollArea, GameList, HoverButton, NavRow
 
 
 FILTER_SENTINEL = object()
+ACTION_GREEN = "#22c55e"
+DEFAULT_CATEGORY_OPTIONS = [
+    "Action",
+    "Action-Adventure",
+    "Role-Playing Games (RPGs)",
+    "Strategy",
+    "Simulation",
+    "Sports",
+    "Racing",
+    "Puzzle",
+    "Sandbox",
+    "Open-World",
+    "Survival and Horror",
+]
+
+
+def sorted_categories_with_uncategorized_last(categories: set[str]) -> list[str]:
+    sorted_categories = sorted(
+        (category for category in categories if category != "Uncategorized"),
+        key=lambda category: category.casefold(),
+    )
+    if "Uncategorized" in categories:
+        sorted_categories.append("Uncategorized")
+    return sorted_categories
 
 
 class MainWindow(QMainWindow):
@@ -114,7 +141,7 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(
             self.nav_button(
-                QStyle.StandardPixmap.SP_DialogYesButton,
+                build_heart_icon(),
                 "Favorites",
                 count_label=self.favorite_games_count,
                 on_click=lambda: self.set_library_filter("favorites"),
@@ -137,6 +164,7 @@ class MainWindow(QMainWindow):
                 count_label=self.installed_games_count,
                 on_click=lambda: self.set_library_filter("installed"),
                 filter_key="library:installed",
+                icon_color=ACTION_GREEN,
             )
         )
 
@@ -154,9 +182,10 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         layout.addWidget(
             self.nav_button(
-                QStyle.StandardPixmap.SP_FileDialogDetailedView,
+                build_gear_icon(),
                 "Settings",
                 on_click=self.open_settings_dialog,
+                animated_hover=True,
             )
         )
 
@@ -169,15 +198,17 @@ class MainWindow(QMainWindow):
 
     def nav_button(
         self,
-        icon: QStyle.StandardPixmap | None,
+        icon: QStyle.StandardPixmap | QIcon | None,
         text: str,
         count: str = "",
         active: bool = False,
         count_label: QLabel | None = None,
         on_click=None,
         filter_key: str | object = FILTER_SENTINEL,
+        icon_color: str | None = None,
+        animated_hover: bool = False,
     ) -> QWidget:
-        row = NavRow() if on_click is not None else QFrame()
+        row = NavRow(animated_hover=animated_hover) if on_click is not None else QFrame()
         row.setObjectName("navActive" if active else "navRow")
         row.setFixedHeight(44)
         if on_click is not None:
@@ -192,12 +223,17 @@ class MainWindow(QMainWindow):
         if icon is not None:
             icon_label = QLabel()
             icon_label.setObjectName("navIcon")
-            icon_label.setPixmap(self.style().standardIcon(icon).pixmap(18, 18))
+            nav_icon = icon if isinstance(icon, QIcon) else self.style().standardIcon(icon)
+            if icon_color is not None:
+                nav_icon = tinted_icon(nav_icon, icon_color)
+            icon_label.setPixmap(nav_icon.pixmap(18, 18))
             layout.addWidget(icon_label)
 
         label = QLabel(text)
         label.setObjectName("navText")
         label.setProperty("active", active)
+        label.setProperty("compact", len(text) > 14)
+        label.setToolTip(text)
         if count_label is None:
             count_label = QLabel(count)
         count_label.setObjectName("navCount")
@@ -229,11 +265,11 @@ class MainWindow(QMainWindow):
         self.search_input = search
 
         grid_button = HoverButton("Grid View")
-        grid_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView))
+        grid_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogListView))
         grid_button.setObjectName("toolbarActive")
         grid_button.clicked.connect(lambda: self.set_view_mode("grid"))
         list_button = HoverButton("List View")
-        list_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogListView))
+        list_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView))
         list_button.clicked.connect(lambda: self.set_view_mode("list"))
         self.grid_button = grid_button
         self.list_button = list_button
@@ -250,8 +286,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(sort)
         layout.addLayout(toolbar)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
+        scroll = GameGridScrollArea()
         scroll.setMinimumSize(0, 220)
         scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         scroll.setObjectName("gameScroll")
@@ -283,7 +318,7 @@ class MainWindow(QMainWindow):
         add_game.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogNewFolder))
         add_game.clicked.connect(self.add_game)
         favorite_game = HoverButton("Add Favorite")
-        favorite_game.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogYesButton))
+        favorite_game.setIcon(build_heart_icon())
         favorite_game.clicked.connect(self.toggle_selected_favorite)
         favorite_game.setEnabled(False)
         edit_game = HoverButton("Edit Game")
@@ -295,7 +330,9 @@ class MainWindow(QMainWindow):
         remove_game.clicked.connect(self.remove_selected_game)
         remove_game.setEnabled(False)
         launch_game = HoverButton("Launch Game")
-        launch_game.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
+        launch_game.setIcon(
+            tinted_icon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay), ACTION_GREEN)
+        )
         launch_game.clicked.connect(self.launch_selected_game)
         launch_game.setEnabled(False)
         self.favorite_button = favorite_game
@@ -401,9 +438,23 @@ class MainWindow(QMainWindow):
             inactive_button.style().polish(inactive_button)
 
     def categories(self) -> list[str]:
-        default_categories = {"Action", "Shooter", "Racing", "Strategy", "Sports"}
         game_categories = {game.category for game in self.games if game.category}
-        return sorted(default_categories | game_categories)
+        hidden_categories = set(self.settings.get("hidden_categories", []))
+        return sorted_categories_with_uncategorized_last(game_categories - hidden_categories)
+
+    def category_options(self) -> list[str]:
+        game_categories = {game.category for game in self.games if game.category}
+        return sorted_categories_with_uncategorized_last(set(DEFAULT_CATEGORY_OPTIONS) | game_categories)
+
+    def canonical_category(self, category: str) -> str:
+        cleaned_category = category.strip() or "Uncategorized"
+        for option in DEFAULT_CATEGORY_OPTIONS:
+            if option.casefold() == cleaned_category.casefold():
+                return option
+        for option in self.categories():
+            if option.casefold() == cleaned_category.casefold():
+                return option
+        return cleaned_category
 
     def category_count(self, category: str) -> int:
         return sum(1 for game in self.games if game.category == category)
@@ -440,16 +491,135 @@ class MainWindow(QMainWindow):
         for category in self.categories():
             count_label = QLabel(str(self.category_count(category)))
             self.category_count_labels[category] = count_label
-            self.category_layout.addWidget(
-                self.nav_button(
-                    None,
-                    category,
-                    count_label=count_label,
-                    active=self.active_filter_key() == f"category:{category}",
-                    on_click=lambda selected=category: self.set_category_filter(selected),
-                    filter_key=f"category:{category}",
+            row = self.nav_button(
+                None,
+                category,
+                count_label=count_label,
+                active=self.active_filter_key() == f"category:{category}",
+                on_click=lambda selected=category: self.set_category_filter(selected),
+                filter_key=f"category:{category}",
+            )
+            row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            row.customContextMenuRequested.connect(
+                lambda position, selected=category, widget=row: self.show_category_context_menu(
+                    selected,
+                    widget.mapToGlobal(position),
                 )
             )
+            self.category_layout.addWidget(row)
+
+    def show_category_context_menu(self, category: str, global_pos) -> None:
+        menu = QMenu(self)
+        rename_action = menu.addAction("Rename Category")
+        rename_action.setEnabled(category != "Uncategorized")
+        remove_action = menu.addAction("Remove Category")
+        remove_action.setEnabled(category != "Uncategorized")
+
+        selected_action = menu.exec(global_pos)
+        if selected_action == rename_action:
+            self.rename_category(category)
+        elif selected_action == remove_action:
+            self.remove_category(category)
+
+    def rename_category(self, category: str) -> None:
+        if category == "Uncategorized":
+            QMessageBox.information(self, "Rename Category", "Uncategorized cannot be renamed.")
+            return
+
+        options = self.category_options()
+        current_index = options.index(category) if category in options else 0
+        new_category, accepted = QInputDialog.getItem(
+            self,
+            "Rename Category",
+            "Category name:",
+            options,
+            current_index,
+            True,
+        )
+        if not accepted:
+            return
+
+        new_category = self.canonical_category(new_category)
+        if not new_category or new_category == category:
+            return
+
+        if new_category == "Uncategorized":
+            QMessageBox.warning(
+                self,
+                "Rename Category",
+                "Use Remove Category if you want to move games to Uncategorized.",
+            )
+            return
+
+        existing_categories = set(self.categories())
+        if new_category in existing_categories:
+            answer = QMessageBox.question(
+                self,
+                "Rename Category",
+                f"'{new_category}' already exists. Merge '{category}' into it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        renamed_count = 0
+        for game in self.games:
+            if game.category == category:
+                game.category = new_category
+                renamed_count += 1
+
+        if not renamed_count:
+            return
+
+        hidden_categories = set(self.settings.get("hidden_categories", []))
+        hidden_categories.discard(new_category)
+        self.settings["hidden_categories"] = sorted(hidden_categories)
+        save_games(self.games)
+        save_settings(self.settings)
+
+        if self.active_category == category:
+            self.active_category = new_category
+
+        self.rebuild_category_rows()
+        self.refresh_library_view()
+
+    def remove_category(self, category: str) -> None:
+        if category == "Uncategorized":
+            QMessageBox.information(self, "Remove Category", "Uncategorized cannot be removed.")
+            return
+
+        affected_count = self.category_count(category)
+        message = f"Remove category '{category}'?"
+        if affected_count:
+            message += f"\n\n{affected_count} game(s) will be moved to Uncategorized."
+
+        answer = QMessageBox.question(
+            self,
+            "Remove Category",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        for game in self.games:
+            if game.category == category:
+                game.category = "Uncategorized"
+
+        hidden_categories = set(self.settings.get("hidden_categories", []))
+        hidden_categories.add(category)
+        self.settings["hidden_categories"] = sorted(hidden_categories)
+        save_games(self.games)
+        save_settings(self.settings)
+
+        if self.active_category == category:
+            self.active_category = None
+            self.active_library_filter = "all"
+
+        self.rebuild_category_rows()
+        self.refresh_library_view()
 
     def filtered_games(self) -> list[Game]:
         query = self.search_text.casefold()
@@ -609,6 +779,11 @@ class MainWindow(QMainWindow):
         open_folder_action.setEnabled(bool(game.executable))
         menu.addSeparator()
         edit_action = menu.addAction("Edit")
+        change_cover_action = menu.addAction("Change Cover")
+        open_cover_action = menu.addAction("Open Cover")
+        open_cover_action.setEnabled(bool(game.cover and Path(game.cover).exists()))
+        remove_cover_action = menu.addAction("Remove Cover")
+        remove_cover_action.setEnabled(bool(game.cover))
         favorite_text = "Remove Favorite" if game.favorite else "Add Favorite"
         favorite_action = menu.addAction(favorite_text)
         menu.addSeparator()
@@ -621,17 +796,26 @@ class MainWindow(QMainWindow):
             self.open_selected_game_folder()
         elif selected_action == edit_action:
             self.edit_selected_game()
+        elif selected_action == change_cover_action:
+            self.change_selected_game_cover()
+        elif selected_action == open_cover_action:
+            self.open_selected_game_cover()
+        elif selected_action == remove_cover_action:
+            self.remove_selected_game_cover()
         elif selected_action == favorite_action:
             self.toggle_selected_favorite()
         elif selected_action == remove_action:
             self.remove_selected_game()
 
     def add_game(self) -> None:
-        dialog = GameDialog(self, categories=self.categories())
+        dialog = GameDialog(self, categories=self.category_options())
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        self.games.append(dialog.game())
+        new_game = dialog.game()
+        new_game.category = self.canonical_category(new_game.category)
+        self.unhide_category(new_game.category)
+        self.games.append(new_game)
         save_games(self.games)
         self.rebuild_category_rows()
         self.search_text = ""
@@ -641,13 +825,25 @@ class MainWindow(QMainWindow):
             self.sort_combo.setCurrentText("Recently Added")
         self.set_library_filter("installed")
 
+    def unhide_category(self, category: str) -> None:
+        hidden_categories = set(self.settings.get("hidden_categories", []))
+        if category not in hidden_categories:
+            return
+
+        hidden_categories.remove(category)
+        self.settings["hidden_categories"] = sorted(hidden_categories)
+        save_settings(self.settings)
+
     def open_settings_dialog(self) -> None:
         dialog = SettingsDialog(self.settings, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        self.settings = dialog.settings()
-        save_settings(self.settings)
+        if dialog.imported_backup:
+            self.settings = load_settings()
+        else:
+            self.settings = dialog.settings()
+            save_settings(self.settings)
         HoverButton.animations_enabled = self.settings.get("show_animations", True)
         self.apply_appearance_settings()
 
@@ -676,11 +872,13 @@ class MainWindow(QMainWindow):
             return
 
         selected_index = self.games.index(self.selected_game)
-        dialog = GameDialog(self, self.selected_game, categories=self.categories())
+        dialog = GameDialog(self, self.selected_game, categories=self.category_options())
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
         updated_game = dialog.game()
+        updated_game.category = self.canonical_category(updated_game.category)
+        self.unhide_category(updated_game.category)
         self.games[selected_index] = updated_game
         self.selected_game = updated_game
         save_games(self.games)
@@ -753,6 +951,57 @@ class MainWindow(QMainWindow):
         except OSError as error:
             QMessageBox.critical(self, "Open Game Folder", f"Could not open folder:\n{error}")
 
+    def change_selected_game_cover(self) -> None:
+        if self.selected_game is None:
+            return
+
+        cover, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Cover Image",
+            str(Path.home()),
+            "Image Files (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*.*)",
+        )
+        if not cover:
+            return
+
+        self.selected_game.cover = cover
+        save_games(self.games)
+        self.refresh_library_view()
+        self.select_game(self.selected_game)
+
+    def open_selected_game_cover(self) -> None:
+        if self.selected_game is None:
+            return
+
+        cover = Path(self.selected_game.cover)
+        if not cover.exists():
+            QMessageBox.warning(self, "Open Cover", "Cover image not found.")
+            return
+
+        try:
+            subprocess.Popen(["explorer", str(cover)])
+        except OSError as error:
+            QMessageBox.critical(self, "Open Cover", f"Could not open cover:\n{error}")
+
+    def remove_selected_game_cover(self) -> None:
+        if self.selected_game is None or not self.selected_game.cover:
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "Remove Cover",
+            f"Remove cover from '{self.selected_game.title}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        self.selected_game.cover = ""
+        save_games(self.games)
+        self.refresh_library_view()
+        self.select_game(self.selected_game)
+
     def update_favorite_button(self) -> None:
         if self.favorite_button is None or self.selected_game is None:
             return
@@ -815,11 +1064,21 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            subprocess.Popen([str(executable)], cwd=str(executable.parent))
+            launch_args = shlex.split(self.selected_game.launch_args)
+        except ValueError as error:
+            QMessageBox.warning(self, "Launch Game", f"Invalid launch arguments:\n{error}")
+            return
+
+        if self.selected_game.run_as_admin:
+            self.launch_as_admin(executable, self.selected_game.launch_args, ask=False)
+            return
+
+        try:
+            subprocess.Popen([str(executable), *launch_args], cwd=str(executable.parent))
             self.mark_selected_game_played()
         except OSError as error:
             if getattr(error, "winerror", None) == 740 and sys.platform == "win32":
-                self.launch_as_admin(executable)
+                self.launch_as_admin(executable, self.selected_game.launch_args)
                 return
 
             QMessageBox.critical(self, "Launch Game", f"Could not launch game:\n{error}")
@@ -833,22 +1092,23 @@ class MainWindow(QMainWindow):
         self.update_details_panel()
         self.refresh_library_view()
 
-    def launch_as_admin(self, executable: Path) -> None:
-        answer = QMessageBox.question(
-            self,
-            "Administrator Required",
-            "This game requires administrator permission. Launch as administrator?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
+    def launch_as_admin(self, executable: Path, arguments: str = "", ask: bool = True) -> None:
+        if ask:
+            answer = QMessageBox.question(
+                self,
+                "Administrator Required",
+                "This game requires administrator permission. Launch as administrator?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
 
         result = ctypes.windll.shell32.ShellExecuteW(
             None,
             "runas",
             str(executable),
-            None,
+            arguments or None,
             str(executable.parent),
             1,
         )

@@ -9,6 +9,8 @@ class Game:
     cover: str = ""
     last_played: str = ""
     favorite: bool = False
+    launch_args: str = ""
+    run_as_admin: bool = False
 
 
 DEFAULT_GAMES = [
