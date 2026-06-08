@@ -121,10 +121,53 @@ def build_stylesheet(settings: dict | None = None) -> str:
     accent = accent_tokens(settings)
     theme = theme_tokens(settings)
     button_hover_bg = theme["control_hover_bg"] or accent["hover"]
+    card_border_thickness = 0
 
     return f"""
 QMainWindow {{
     background: {theme["app_bg"]};
+}}
+
+QDialog {{
+    background: {theme["app_bg"]};
+    color: {theme["text"]};
+}}
+
+QDialog QScrollArea {{
+    background: {theme["panel_bg"]};
+    border: 1px solid {theme["border"]};
+    border-radius: 6px;
+}}
+
+QDialog QScrollArea QWidget {{
+    background: {theme["panel_bg"]};
+}}
+
+QDialog QWidget {{
+    color: {theme["text"]};
+}}
+
+QTabWidget::pane {{
+    background: {theme["panel_bg"]};
+    border: 1px solid {theme["border"]};
+    border-radius: 6px;
+}}
+
+QTabBar::tab {{
+    background: transparent;
+    color: {theme["text_muted"]};
+    padding: 8px 16px;
+    margin-right: 4px;
+    border-bottom: 2px solid transparent;
+}}
+
+QTabBar::tab:selected {{
+    color: {accent["main"]};
+    border-bottom-color: {accent["main"]};
+}}
+
+QTabBar::tab:hover {{
+    color: {theme["text"]};
 }}
 
 #sidebar {{
@@ -136,6 +179,13 @@ QMainWindow {{
     color: {theme["text"]};
     font-weight: 700;
     margin-top: 8px;
+}}
+
+#categoryScroll,
+#categoryScroll QWidget,
+#statisticsScroll,
+#statisticsScroll QWidget {{
+    background: transparent;
 }}
 
 #navRow,
@@ -170,6 +220,7 @@ QMainWindow {{
 }}
 
 QLineEdit,
+QTextEdit,
 QComboBox,
 QPushButton {{
     background: {theme["control_bg"]};
@@ -179,6 +230,34 @@ QPushButton {{
     font-size: 15px;
     min-height: 40px;
     padding: 0 14px;
+}}
+
+QComboBox QAbstractItemView,
+QAbstractItemView {{
+    background: {theme["panel_bg"]};
+    border: 1px solid {theme["control_border"]};
+    color: {theme["text"]};
+    outline: none;
+    selection-background-color: {accent["soft"]};
+    selection-color: {theme["selection_text"]};
+}}
+
+QComboBox QAbstractItemView::item,
+QAbstractItemView::item {{
+    min-height: 30px;
+    padding: 6px 10px;
+}}
+
+QComboBox QAbstractItemView::item:hover,
+QAbstractItemView::item:hover {{
+    background: {button_hover_bg};
+    color: {theme["text"]};
+}}
+
+QComboBox QAbstractItemView::item:selected,
+QAbstractItemView::item:selected {{
+    background: {accent["soft"]};
+    color: {theme["selection_text"]};
 }}
 
 QPushButton {{
@@ -199,6 +278,29 @@ QPushButton:disabled {{
     background: {theme["disabled_bg"]};
     border-color: {theme["border"]};
     color: {theme["disabled_text"]};
+}}
+
+#textLinkButton {{
+    background: transparent;
+    border: none;
+    color: {accent["main"]};
+    font-size: 14px;
+    font-weight: 700;
+    min-height: 24px;
+    padding: 0 4px;
+}}
+
+#textLinkButton:hover {{
+    background: transparent;
+    border: none;
+    color: {accent["dark"]};
+    text-decoration: underline;
+}}
+
+#textLinkButton:pressed {{
+    background: transparent;
+    border: none;
+    color: {accent["text"]};
 }}
 
 #toolbarActive {{
@@ -222,13 +324,13 @@ QPushButton:disabled {{
 
 #gameCard {{
     background: {theme["card_bg"]};
-    border: 2px solid transparent;
+    border: {card_border_thickness}px solid {accent["border"] if card_border_thickness else "transparent"};
     border-radius: 8px;
 }}
 
 #gameCard[selected="true"] {{
     background: {accent["selected"]};
-    border-color: {accent["main"]};
+    border-color: {accent["main"] if card_border_thickness else "transparent"};
 }}
 
 #cover {{
@@ -298,6 +400,61 @@ QTableCornerButton::section {{
     border: 1px solid {theme["border"]};
 }}
 
+QSlider::groove:horizontal {{
+    background: {theme["control_border"]};
+    border-radius: 3px;
+    height: 6px;
+}}
+
+QSlider::sub-page:horizontal {{
+    background: {accent["main"]};
+    border-radius: 3px;
+}}
+
+QSlider::handle:horizontal {{
+    background: {accent["main"]};
+    border: 2px solid {theme["panel_bg"]};
+    border-radius: 8px;
+    width: 16px;
+    height: 16px;
+    margin: -6px 0;
+}}
+
+QSlider::handle:horizontal:hover {{
+    background: {accent["dark"]};
+}}
+
+QScrollBar:vertical {{
+    background: transparent;
+    width: 12px;
+    margin: 4px 3px 4px 3px;
+}}
+
+QScrollBar::handle:vertical {{
+    background: {accent["main"]};
+    border: none;
+    border-radius: 4px;
+    min-height: 28px;
+}}
+
+QScrollBar::handle:vertical:hover {{
+    background: {accent["dark"]};
+}}
+
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {{
+    background: transparent;
+    border: none;
+    height: 0;
+}}
+
+QScrollBar:horizontal {{
+    height: 0;
+    background: transparent;
+}}
+
 #detailsPanel {{
     background: {theme["panel_bg"]};
     border: 1px solid {theme["border"]};
@@ -318,6 +475,75 @@ QTableCornerButton::section {{
 #detailsPath {{
     color: {theme["text_muted"]};
     font-size: 12px;
+}}
+
+#detailsCollapseButton {{
+    background: {theme["control_bg"]};
+    border: 1px solid {accent["border"]};
+    border-radius: 8px;
+    color: {accent["main"]};
+    font-size: 12px;
+    font-weight: 800;
+    min-width: 22px;
+    max-width: 22px;
+    min-height: 22px;
+    max-height: 22px;
+    padding: 0;
+}}
+
+#detailsCollapseButton:hover {{
+    background: {accent["soft"]};
+    border-color: {accent["main"]};
+    color: {accent["dark"]};
+}}
+
+#playtimeCard {{
+    background: {theme["panel_bg"]};
+    border: 1px solid {theme["border"]};
+    border-radius: 6px;
+}}
+
+#playtimeValue {{
+    color: {theme["text"]};
+    font-size: 18px;
+    font-weight: 800;
+}}
+
+#playtimeIcon {{
+    min-width: 22px;
+}}
+
+#trackingStatus {{
+    background: {theme["control_bg"]};
+    border: 1px solid {theme["border"]};
+    border-radius: 6px;
+}}
+
+#trackingDot {{
+    color: {theme["disabled_text"]};
+    font-size: 13px;
+    font-weight: 800;
+}}
+
+#trackingDot[active="true"] {{
+    color: #22c55e;
+}}
+
+#trackingText {{
+    color: {theme["text_meta"]};
+    font-size: 12px;
+    font-weight: 700;
+}}
+
+#mainHeaderTitle {{
+    color: {theme["text"]};
+    font-size: 22px;
+    font-weight: 800;
+}}
+
+#mainHeaderSubtitle {{
+    color: {theme["text_muted"]};
+    font-size: 13px;
 }}
 
 #emptyState {{
@@ -344,6 +570,62 @@ QTableCornerButton::section {{
     color: {theme["text"]};
     font-size: 18px;
     font-weight: 800;
+}}
+
+#detailHeroTitle {{
+    color: {theme["text"]};
+    font-size: 24px;
+    font-weight: 800;
+}}
+
+#detailStars {{
+    color: {theme["disabled_text"]};
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: 1px;
+}}
+
+#detailHeaderDescription {{
+    color: {theme["text_meta"]};
+    font-size: 14px;
+    line-height: 1.35;
+}}
+
+#detailCover {{
+    background: {theme["cover_bg"]};
+    border: 1px solid {accent["border"]};
+    border-radius: 6px;
+    color: {theme["text_muted"]};
+    font-size: 16px;
+    font-weight: 800;
+}}
+
+#detailBodyText {{
+    color: {theme["text_meta"]};
+    font-size: 14px;
+}}
+
+#detailTabPage {{
+    background: {theme["panel_bg"]};
+}}
+
+#detailValue {{
+    color: {theme["text"]};
+    font-size: 14px;
+}}
+
+#detailSectionTitle {{
+    color: {theme["text"]};
+    font-size: 15px;
+    font-weight: 800;
+}}
+
+#detailNotes {{
+    background: {theme["control_bg"]};
+    border: 1px solid {theme["border"]};
+    border-radius: 6px;
+    color: {theme["text"]};
+    padding: 10px;
 }}
 """
 

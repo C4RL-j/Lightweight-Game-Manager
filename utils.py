@@ -26,6 +26,18 @@ def format_last_played(value: str) -> str:
     return played_at.strftime("%Y-%m-%d %I:%M %p")
 
 
+def format_duration(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, remaining_seconds = divmod(remainder, 60)
+
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m"
+    return f"{remaining_seconds}s"
+
+
 def system_theme_name() -> str:
     if sys.platform != "win32":
         return "Light"

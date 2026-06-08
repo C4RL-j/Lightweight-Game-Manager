@@ -15,6 +15,8 @@
 - Storage:
   - Game library is saved in `data/games.json`.
   - App settings are saved in `data/settings.json`.
+  - Removed game history is saved in `data/archived_games.json` so re-added games can restore tracking data later.
+  - Playtime Tracking includes archived removed-game records in its visual/stat data, skipping duplicates when the game is currently installed again.
 
 - UX behavior:
   - Single click selects a game.
@@ -201,8 +203,12 @@ Keep these in mind for future feature work:
    - Optional "run as administrator always" setting.
    - Useful for games that require UAC or special launch flags.
 3. Backup / Export Library
-   - Status: Implemented basic zip export/import in Settings > Library.
-   - Export `games.json`, `settings.json`, and later local covers.
+   - Status: Implemented zip export/import in Settings > Library.
+   - Export `games.json`, `settings.json`, and existing cover image files.
+   - Import supports Merge and Overwrite modes.
+   - Merge keeps current data, adds missing backup games, combines play sessions/playtime, and does not overwrite settings.
+   - Overwrite replaces the current library/settings with the backup.
+   - Import restores cover images into `data/covers/` and updates cover paths.
    - Import backup into a fresh install.
    - Helps keep safe versions before future app changes.
 4. Better Cover Management
@@ -213,6 +219,93 @@ Keep these in mind for future feature work:
 5. Game Notes
    - Add notes to selected game details.
    - Useful for install notes, mod notes, server/account reminders, or personal tags.
+
+## Future Feature: Playtime Tracking
+
+Reference image: `project referrence/playtime tracking.png`
+
+Do not jump straight to the full analytics screen. Build the feature in this order:
+
+1. Core playtime tracking engine
+   - Status: Implemented basic process-based tracking.
+   - Track start time when launching a game.
+   - Watch for the launched process to exit.
+   - Add elapsed time to the game record.
+   - Increment launch count.
+2. Show total playtime and launch count in selected game details
+   - Status: Implemented.
+   - Add compact details such as `Playtime`, `Launches`, and later `Average session`.
+3. Add Recent Sessions small table/panel
+   - Status: Implemented as right-click `View Play Sessions` dialog.
+   - Store session start/end/duration records.
+   - Show the latest sessions for the selected game.
+4. Later full Playtime Tracking page
+   - Status: Stacked Playtime Tracking page v1 implemented.
+   - Build a dedicated view inspired by the reference image.
+   - Current v1 includes stat cards, top played games, and recent sessions.
+   - Later add monthly breakdowns, activity charts, and tracking status.
+
+Notes:
+
+- Simple v1 should be process-based and lightweight.
+- Some games launch a separate launcher/process; advanced tracking can be handled later.
+- This is a good target for v0.3 or v0.4 after the core app remains stable.
+
+Future advanced tracking:
+
+- Better launcher/process tracking is saved for later and is not a priority right now.
+- Current focus is direct `.exe` launches.
+- Later, support games that launch another process by allowing per-game tracking mode:
+  - Track launched process.
+  - Track process by name, such as `Game.exe`.
+  - Wait for the target process to appear.
+  - End playtime only when the target process exits.
+- Useful for launchers or games that spawn a separate actual game process.
+
+## Future Feature: Statistics Tool
+
+Keep deeper analytics separate from Playtime Tracking so the Playtime page stays focused and not overloaded.
+
+Status: Statistics v1 implemented.
+
+Current v1 includes:
+
+- Total Games stat card.
+- Total Playtime stat card.
+- Average Playtime stat card.
+- Completed Games stat card.
+- Playtime by Category table.
+- Playtime by Category donut chart.
+- Completion Status table.
+- Completion Status donut chart.
+- Playtime Over Time monthly line chart.
+- Most Played Games table.
+- Recent Activity table.
+
+Playtime Tracking should focus on:
+
+- Current tracking status.
+- Total playtime and launch count.
+- Recent sessions.
+- Top played games.
+- Session/history controls.
+
+Statistics should focus on bigger patterns and library analytics:
+
+- Weekly activity heatmap.
+- Monthly playtime by game chart.
+- Playtime by category chart.
+- Library composition stats.
+- Favorites vs non-favorites stats.
+- Installed vs missing executable counts.
+- Most launched games over time.
+- Average session trends.
+
+Recommended approach:
+
+- Keep the current Top Played Chart in Playtime Tracking because it is a direct summary.
+- Add a separate `Statistics` sidebar item under Tools later.
+- Put heavier visuals such as heatmaps, monthly charts, and category charts in the Statistics page.
 
 ### Appearance Functionality Order
 
