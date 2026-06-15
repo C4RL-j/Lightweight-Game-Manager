@@ -129,7 +129,7 @@ Future installer pass:
 - Installer should create Start Menu/Desktop shortcuts.
 - Installer should include uninstall support.
 - Installer output target:
-  - `LightweightGameManagerSetup-0.1.0.exe`
+  - `LightweightGameManagerSetup-1.4.0.exe`
 
 ## Future Feature: Appearance Settings
 

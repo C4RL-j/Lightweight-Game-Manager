@@ -1,12 +1,9 @@
-.venv/
-__pycache__/
-*.pyc
-
+data/
+oldsave/
+project referrence/
 build/
 dist/
-
-*.log
-
-data/*.json
-
 *.zip
+*.7z
+__pycache__/
+.venv/

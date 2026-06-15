@@ -8,7 +8,11 @@ a = Analysis(
     datas=[
         ("assets/app_icon.png", "assets"),
         ("assets/gear.png", "assets"),
+        ("assets/logo/*.png", "assets/logo"),
+        ("assets/sidebar ico/*.png", "assets/sidebar ico"),
         ("assets/playtime/*.png", "assets/playtime"),
+        ("assets/statistics/*.png", "assets/statistics"),
+        ("assets/backup&restore/*.png", "assets/backup&restore"),
     ],
     hiddenimports=[],
     hookspath=[],

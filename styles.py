@@ -122,6 +122,7 @@ def build_stylesheet(settings: dict | None = None) -> str:
     theme = theme_tokens(settings)
     button_hover_bg = theme["control_hover_bg"] or accent["hover"]
     card_border_thickness = 0
+    cover_border_color = accent["border"] if (settings or {}).get("show_cover_border", True) else "transparent"
 
     return f"""
 QMainWindow {{
@@ -222,6 +223,8 @@ QTabBar::tab:hover {{
 QLineEdit,
 QTextEdit,
 QComboBox,
+QDateEdit,
+QSpinBox,
 QPushButton {{
     background: {theme["control_bg"]};
     border: 1px solid {theme["control_border"]};
@@ -242,6 +245,68 @@ QAbstractItemView {{
     selection-color: {theme["selection_text"]};
 }}
 
+QDateEdit::drop-down,
+QSpinBox::up-button,
+QSpinBox::down-button {{
+    background: {theme["control_bg"]};
+    border-left: 1px solid {theme["control_border"]};
+    width: 22px;
+}}
+
+QDateEdit::drop-down:hover,
+QSpinBox::up-button:hover,
+QSpinBox::down-button:hover {{
+    background: {button_hover_bg};
+}}
+
+QCalendarWidget QWidget {{
+    background: {theme["panel_bg"]};
+    color: {theme["text"]};
+}}
+
+QCalendarWidget QToolButton {{
+    background: {theme["control_bg"]};
+    border: 1px solid {theme["control_border"]};
+    border-radius: 5px;
+    color: {theme["text"]};
+    min-height: 28px;
+    padding: 2px 8px;
+}}
+
+QCalendarWidget QToolButton:hover {{
+    background: {button_hover_bg};
+    border-color: {accent["main"]};
+}}
+
+QCalendarWidget QMenu {{
+    background: {theme["panel_bg"]};
+    color: {theme["text"]};
+}}
+
+QCalendarWidget QSpinBox {{
+    background: {theme["control_bg"]};
+    color: {theme["text"]};
+    border: 1px solid {theme["control_border"]};
+    border-radius: 5px;
+    min-height: 26px;
+}}
+
+QCalendarWidget QAbstractItemView {{
+    background: {theme["panel_bg"]};
+    color: {theme["text"]};
+    selection-background-color: {accent["main"]};
+    selection-color: white;
+    outline: none;
+}}
+
+QCalendarWidget QAbstractItemView:enabled {{
+    color: {theme["text"]};
+}}
+
+QCalendarWidget QAbstractItemView:disabled {{
+    color: {theme["disabled_text"]};
+}}
+
 QComboBox QAbstractItemView::item,
 QAbstractItemView::item {{
     min-height: 30px;
@@ -258,6 +323,35 @@ QComboBox QAbstractItemView::item:selected,
 QAbstractItemView::item:selected {{
     background: {accent["soft"]};
     color: {theme["selection_text"]};
+}}
+
+QMenu {{
+    background: {theme["panel_bg"]};
+    border: 1px solid {theme["control_border"]};
+    color: {theme["text"]};
+    padding: 6px;
+}}
+
+QMenu::item {{
+    background: transparent;
+    color: {theme["text"]};
+    padding: 7px 26px 7px 22px;
+    border-radius: 5px;
+}}
+
+QMenu::item:selected {{
+    background: {accent["soft"]};
+    color: {theme["selection_text"]};
+}}
+
+QMenu::item:disabled {{
+    color: {theme["disabled_text"]};
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background: {theme["border"]};
+    margin: 6px 4px;
 }}
 
 QPushButton {{
@@ -313,6 +407,22 @@ QPushButton:disabled {{
     background: {accent["hover_active"]};
 }}
 
+#fullscreenExitButton {{
+    background: {theme["control_bg"]};
+    border: 1px solid {accent["border"]};
+    color: {theme["text"]};
+    font-size: 13px;
+    font-weight: 700;
+    min-height: 34px;
+    padding: 0 10px;
+}}
+
+#fullscreenExitButton:hover {{
+    background: {accent["soft"]};
+    border-color: {accent["main"]};
+    color: {accent["dark"]};
+}}
+
 #gameScroll {{
     border: none;
     background: {theme["content_bg"]};
@@ -335,14 +445,14 @@ QPushButton:disabled {{
 
 #cover {{
     background: {theme["cover_bg"]};
-    border: 2px solid {accent["border"]};
+    border: 2px solid {cover_border_color};
     border-radius: 6px;
     color: {theme["text_muted"]};
 }}
 
 #cover[placeholder="true"] {{
     background: {accent["soft"]};
-    border-color: {accent["border"]};
+    border-color: {cover_border_color};
     color: {accent["text"]};
 }}
 
@@ -359,6 +469,12 @@ QPushButton:disabled {{
 #gameTitle {{
     color: {theme["text_strong"]};
     font-size: 15px;
+    font-weight: 700;
+}}
+
+#gameRating {{
+    color: #f5b301;
+    font-size: 12px;
     font-weight: 700;
 }}
 
@@ -463,13 +579,13 @@ QScrollBar:horizontal {{
 
 #detailsTitle {{
     color: {theme["text"]};
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 800;
 }}
 
 #detailsMeta {{
     color: {theme["text_meta"]};
-    font-size: 13px;
+    font-size: 12px;
 }}
 
 #detailsPath {{
@@ -480,14 +596,14 @@ QScrollBar:horizontal {{
 #detailsCollapseButton {{
     background: {theme["control_bg"]};
     border: 1px solid {accent["border"]};
-    border-radius: 8px;
+    border-radius: 7px;
     color: {accent["main"]};
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 800;
-    min-width: 22px;
-    max-width: 22px;
-    min-height: 22px;
-    max-height: 22px;
+    min-width: 24px;
+    max-width: 24px;
+    min-height: 24px;
+    max-height: 24px;
     padding: 0;
 }}
 
@@ -495,6 +611,57 @@ QScrollBar:horizontal {{
     background: {accent["soft"]};
     border-color: {accent["main"]};
     color: {accent["dark"]};
+}}
+
+#detailsActionButton {{
+    background: {theme["control_bg"]};
+    border: 1px solid {accent["border"]};
+    border-radius: 8px;
+    color: {theme["text"]};
+    min-width: 28px;
+    max-width: 28px;
+    min-height: 28px;
+    max-height: 28px;
+    padding: 0;
+}}
+
+#detailsActionButton:hover {{
+    background: {accent["soft"]};
+    border-color: {accent["main"]};
+}}
+
+#detailsActionButton:disabled {{
+    background: {theme["disabled_bg"]};
+    border-color: {theme["border"]};
+    color: {theme["disabled_text"]};
+}}
+
+#segmentedControl {{
+    background: {theme["control_bg"]};
+    border: 1px solid {theme["border"]};
+    border-radius: 7px;
+}}
+
+#segmentButton {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    color: {theme["text_meta"]};
+    font-size: 12px;
+    font-weight: 700;
+    min-height: 24px;
+    padding: 2px 10px;
+}}
+
+#segmentButton:hover {{
+    background: {accent["soft"]};
+    color: {theme["text"]};
+}}
+
+#segmentButton:checked {{
+    background: {accent["main"]};
+    border-color: {accent["main"]};
+    color: #ffffff;
 }}
 
 #playtimeCard {{
@@ -583,6 +750,10 @@ QScrollBar:horizontal {{
     font-size: 20px;
     font-weight: 800;
     letter-spacing: 1px;
+}}
+
+#detailStars[rated="true"] {{
+    color: #f5b301;
 }}
 
 #detailHeaderDescription {{

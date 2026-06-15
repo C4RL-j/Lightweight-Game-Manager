@@ -26,6 +26,18 @@ def format_last_played(value: str) -> str:
     return played_at.strftime("%Y-%m-%d %I:%M %p")
 
 
+def format_short_date(value: str) -> str:
+    if not value:
+        return ""
+
+    try:
+        date_value = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+
+    return date_value.strftime("%m/%d/%y")
+
+
 def format_duration(seconds: int) -> str:
     seconds = max(0, int(seconds))
     hours, remainder = divmod(seconds, 3600)
@@ -36,6 +48,22 @@ def format_duration(seconds: int) -> str:
     if minutes:
         return f"{minutes}m"
     return f"{remaining_seconds}s"
+
+
+def rating_stars_text(rating: float) -> str:
+    rating = max(0.0, min(5.0, float(rating or 0)))
+    if rating <= 0:
+        return "☆☆☆☆☆ Not rated"
+
+    full_stars = int(round(rating))
+    return f"{'★' * full_stars}{'☆' * (5 - full_stars)} {rating:.1f}/5"
+
+
+def format_rating_value(rating: float) -> str:
+    rating = max(0.0, min(5.0, float(rating or 0)))
+    if rating <= 0:
+        return "Not rated"
+    return f"{rating:.1f}/5"
 
 
 def system_theme_name() -> str:
@@ -55,6 +83,10 @@ def system_theme_name() -> str:
 
 
 def build_app_icon() -> QIcon:
+    logo_icon = resource_path("assets/logo/LGM.png")
+    if logo_icon.exists():
+        return QIcon(str(logo_icon))
+
     asset_icon = resource_path("assets/app_icon.png")
     if asset_icon.exists():
         return QIcon(str(asset_icon))
@@ -77,6 +109,14 @@ def build_app_icon() -> QIcon:
     painter.end()
 
     return QIcon(pixmap)
+
+
+def build_tracking_icon() -> QIcon:
+    tracking_icon = resource_path("assets/logo/LGM tracking.png")
+    if tracking_icon.exists():
+        return QIcon(str(tracking_icon))
+
+    return build_app_icon()
 
 
 def tinted_icon(icon: QIcon, color: str, size: int = 18) -> QIcon:

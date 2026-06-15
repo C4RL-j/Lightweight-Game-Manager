@@ -1,4 +1,5 @@
 import math
+from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import QFileInfo, Property, QEasingCurve, QPropertyAnimation, QRect, QRectF, QSize, Qt, Signal
@@ -7,6 +8,7 @@ from PySide6.QtWidgets import (
     QFileIconProvider,
     QFrame,
     QGridLayout,
+    QHeaderView,
     QLabel,
     QPushButton,
     QScrollArea,
@@ -19,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from models import Game
-from utils import format_duration, format_last_played
+from utils import format_duration, format_rating_value, format_short_date, rating_stars_text
 
 
 CARD_SPACING = 26
@@ -34,6 +36,7 @@ COVER_SIZES = {
 }
 
 ICON_PROVIDER = QFileIconProvider()
+EMPTY_HELPER_TEXT = "Launch a game to start tracking"
 
 
 def executable_icon(path: str) -> QIcon:
@@ -42,16 +45,39 @@ def executable_icon(path: str) -> QIcon:
     return ICON_PROVIDER.icon(QFileInfo(path))
 
 
+def draw_empty_state(painter: QPainter, rect: QRect, title: str, helper: str = EMPTY_HELPER_TEXT) -> None:
+    muted = painter.pen().color()
+    title_font = QFont(painter.font())
+    title_font.setBold(True)
+    helper_font = QFont(painter.font())
+    helper_font.setPointSize(max(8, helper_font.pointSize() - 1))
+
+    title_rect = rect.adjusted(8, -14, -8, 0)
+    helper_rect = rect.adjusted(8, 18, -8, 0)
+
+    painter.setFont(title_font)
+    painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, title)
+    painter.setFont(helper_font)
+    helper_color = QColor(muted)
+    helper_color.setAlpha(180)
+    painter.setPen(helper_color)
+    painter.drawText(helper_rect, Qt.AlignmentFlag.AlignCenter, helper)
+
+
 class PlaytimeBarChart(QWidget):
+    bar_clicked = Signal(int)
+
     def __init__(self) -> None:
         super().__init__()
         self.data: list[tuple[str, int, str]] = []
+        self.bar_regions: list[tuple[QRectF, int]] = []
         self.display_limit: int | None = 5
         self.accent_color = "#2377b9"
         self.text_color = "#172033"
         self.muted_color = "#667085"
         self.setMinimumHeight(260)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_data(self, data: list[tuple[str, int, str]]) -> None:
         rows = [(title, seconds, executable) for title, seconds, executable in data if seconds > 0]
@@ -72,11 +98,39 @@ class PlaytimeBarChart(QWidget):
         self.muted_color = muted_color
         self.update()
 
+    def mouseMoveEvent(self, event) -> None:
+        point = event.position()
+        for rect, index in self.bar_regions:
+            if rect.contains(point) and 0 <= index < len(self.data):
+                title, seconds, _executable = self.data[index]
+                QToolTip.showText(
+                    event.globalPosition().toPoint(),
+                    f"{title}: {format_duration(seconds)}\nClick to view playtime details",
+                    self,
+                )
+                return
+        QToolTip.hideText()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            point = event.position()
+            for rect, index in self.bar_regions:
+                if rect.contains(point):
+                    self.bar_clicked.emit(index)
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.bar_regions = []
 
         chart_rect = self.rect().adjusted(18, 16, -18, -16)
         text_color = QColor(self.text_color)
@@ -84,7 +138,7 @@ class PlaytimeBarChart(QWidget):
 
         if not self.data:
             painter.setPen(muted_color)
-            painter.drawText(chart_rect, Qt.AlignmentFlag.AlignCenter, "No playtime data yet")
+            draw_empty_state(painter, chart_rect, "No playtime data yet")
             return
 
         max_seconds = max(seconds for _title, seconds, _executable in self.data)
@@ -105,6 +159,8 @@ class PlaytimeBarChart(QWidget):
         for index, (title, seconds, executable) in enumerate(self.data):
             row_top = chart_rect.top() + (index * row_height)
             row_center = row_top + (row_height / 2)
+            row_rect = QRectF(chart_rect.left(), row_top, chart_rect.width(), row_height)
+            self.bar_regions.append((row_rect, index))
             bar_height = min(24, max(14, row_height * 0.42))
             bar_rect = QRectF(
                 bar_x,
@@ -193,6 +249,7 @@ class PlaytimeBarChart(QWidget):
 
 class DonutChart(QWidget):
     label_clicked = Signal(str)
+    center_clicked = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -202,14 +259,20 @@ class DonutChart(QWidget):
         self.text_color = "#172033"
         self.muted_color = "#667085"
         self.background_color = "#ffffff"
+        self.empty_message = "No data yet"
         self.setMinimumHeight(220)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_data(self, data: list[tuple[str, int, str]], center_title: str = "Total") -> None:
         self.data = [(label, value, color) for label, value, color in data if value > 0]
         self.center_title = center_title
         self.center_value = str(sum(value for _label, value, _color in self.data))
+        self.update()
+
+    def set_empty_message(self, message: str) -> None:
+        self.empty_message = message
         self.update()
 
     def donut_rect_and_hole_size(self) -> tuple[QRectF, float] | None:
@@ -226,20 +289,17 @@ class DonutChart(QWidget):
         )
         return donut_rect, size * 0.54
 
-    def mousePressEvent(self, event) -> None:
+    def segment_at_point(self, point) -> tuple[str, int] | None:
         geometry = self.donut_rect_and_hole_size()
         if not self.data or geometry is None:
-            super().mousePressEvent(event)
-            return
+            return None
 
         donut_rect, hole_size = geometry
-        point = event.position()
         dx = point.x() - donut_rect.center().x()
         dy = point.y() - donut_rect.center().y()
         distance = math.hypot(dx, dy)
         if distance > donut_rect.width() / 2 or distance < hole_size / 2:
-            super().mousePressEvent(event)
-            return
+            return None
 
         angle = (math.degrees(math.atan2(dx, -dy)) + 360) % 360
         total = sum(value for _label, value, _color in self.data)
@@ -247,12 +307,64 @@ class DonutChart(QWidget):
         for label, value, _color in self.data:
             span = 360 * (value / total)
             if cursor_angle <= angle < cursor_angle + span:
-                self.label_clicked.emit(label)
-                event.accept()
-                return
+                return label, value
             cursor_angle += span
 
-        super().mousePressEvent(event)
+        return None
+
+    def center_at_point(self, point) -> bool:
+        geometry = self.donut_rect_and_hole_size()
+        if not self.data or geometry is None:
+            return False
+
+        donut_rect, hole_size = geometry
+        dx = point.x() - donut_rect.center().x()
+        dy = point.y() - donut_rect.center().y()
+        return math.hypot(dx, dy) <= hole_size / 2
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.center_at_point(event.position()):
+            value_text = f"{self.center_value} game{'s' if self.center_value != '1' else ''}"
+            QToolTip.showText(
+                event.globalPosition().toPoint(),
+                f"View all {value_text}",
+                self,
+            )
+            return
+
+        segment = self.segment_at_point(event.position())
+        if segment is None:
+            QToolTip.hideText()
+            return
+
+        label, value = segment
+        total = sum(segment_value for _label, segment_value, _color in self.data)
+        share = (value / total * 100) if total else 0
+        value_text = f"{value} game{'s' if value != 1 else ''}" if self.center_title == "Games" else format_duration(value)
+        QToolTip.showText(
+            event.globalPosition().toPoint(),
+            f"{label}: {value_text} ({share:.0f}%)\nClick to view details",
+            self,
+        )
+
+    def leaveEvent(self, event) -> None:
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if self.center_at_point(event.position()):
+            self.center_clicked.emit()
+            event.accept()
+            return
+
+        segment = self.segment_at_point(event.position())
+        if segment is None:
+            super().mousePressEvent(event)
+            return
+
+        label, _value = segment
+        self.label_clicked.emit(label)
+        event.accept()
 
     def set_text_colors(self, text_color: str, muted_color: str, background_color: str | None = None) -> None:
         self.text_color = text_color
@@ -260,6 +372,18 @@ class DonutChart(QWidget):
         if background_color is not None:
             self.background_color = background_color
         self.update()
+
+    def fitted_center_font(self, text: str, rect: QRectF, bold: bool, preferred_size: int, minimum_size: int) -> QFont:
+        font = QFont(self.font())
+        font.setBold(bold)
+        available_width = max(20, int(rect.width()) - 10)
+        for point_size in range(preferred_size, minimum_size - 1, -1):
+            font.setPointSize(point_size)
+            if QFontMetrics(font).horizontalAdvance(text) <= available_width:
+                return font
+
+        font.setPointSize(minimum_size)
+        return font
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -273,7 +397,7 @@ class DonutChart(QWidget):
 
         if not self.data:
             painter.setPen(muted_color)
-            painter.drawText(chart_rect, Qt.AlignmentFlag.AlignCenter, "No status data yet")
+            draw_empty_state(painter, chart_rect, self.empty_message)
             return
 
         geometry = self.donut_rect_and_hole_size()
@@ -300,21 +424,34 @@ class DonutChart(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(hole_rect)
 
-        value_font = QFont(self.font())
-        value_font.setPointSize(max(12, self.font().pointSize() + 5))
-        value_font.setBold(True)
+        value_rect = hole_rect.adjusted(4, -10, -4, 0)
+        title_rect = hole_rect.adjusted(4, 24, -4, 0)
+        value_font = self.fitted_center_font(
+            self.center_value,
+            value_rect,
+            True,
+            max(12, self.font().pointSize() + 5),
+            8,
+        )
         painter.setFont(value_font)
         painter.setPen(text_color)
-        painter.drawText(hole_rect.adjusted(0, -10, 0, 0), Qt.AlignmentFlag.AlignCenter, self.center_value)
+        painter.drawText(value_rect, Qt.AlignmentFlag.AlignCenter, self.center_value)
 
-        title_font = QFont(self.font())
-        title_font.setPointSize(max(8, self.font().pointSize() - 1))
+        title_font = self.fitted_center_font(
+            self.center_title,
+            title_rect,
+            False,
+            max(8, self.font().pointSize() - 1),
+            7,
+        )
         painter.setFont(title_font)
         painter.setPen(muted_color)
-        painter.drawText(hole_rect.adjusted(0, 24, 0, 0), Qt.AlignmentFlag.AlignCenter, self.center_title)
+        painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, self.center_title)
 
 
 class LineChart(QWidget):
+    point_clicked = Signal(str, int)
+
     def __init__(self) -> None:
         super().__init__()
         self.data: list[tuple[str, int]] = []
@@ -323,12 +460,18 @@ class LineChart(QWidget):
         self.text_color = "#172033"
         self.muted_color = "#667085"
         self.grid_color = "#eef1f5"
+        self.empty_message = "No playtime data yet"
         self.setMinimumHeight(260)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_data(self, data: list[tuple[str, int]]) -> None:
         self.data = data
+        self.update()
+
+    def set_empty_message(self, message: str) -> None:
+        self.empty_message = message
         self.update()
 
     def set_colors(
@@ -365,14 +508,29 @@ class LineChart(QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         for x, y, label, seconds in self.point_positions:
-            if abs(event.position().x() - x) <= 9 and abs(event.position().y() - y) <= 9:
+            if abs(event.position().x() - x) <= 14 and abs(event.position().y() - y) <= 14:
                 QToolTip.showText(
                     event.globalPosition().toPoint(),
-                    f"{label}: {format_duration(seconds)}",
+                    f"{label}: {format_duration(seconds)}\nClick to view sessions",
                     self,
                 )
                 return
         QToolTip.hideText()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            point = event.position()
+            for x, y, label, seconds in self.point_positions:
+                if abs(point.x() - x) <= 18 and abs(point.y() - y) <= 18:
+                    self.point_clicked.emit(label, seconds)
+                    return
+            if self.point_positions:
+                nearest = min(self.point_positions, key=lambda item: abs(point.x() - item[0]))
+                x, _y, label, seconds = nearest
+                if abs(point.x() - x) <= 22:
+                    self.point_clicked.emit(label, seconds)
+                    return
+        super().mousePressEvent(event)
 
     def leaveEvent(self, event) -> None:
         QToolTip.hideText()
@@ -393,13 +551,13 @@ class LineChart(QWidget):
 
         if not self.data:
             painter.setPen(muted_color)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No playtime data yet")
+            draw_empty_state(painter, self.rect(), self.empty_message)
             return
 
         max_seconds = max(seconds for _label, seconds in self.data)
         if max_seconds <= 0:
             painter.setPen(muted_color)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No monthly playtime yet")
+            draw_empty_state(painter, self.rect(), self.empty_message)
             return
 
         scale_hours, hour_step = self.nice_hour_scale(max_seconds)
@@ -449,11 +607,21 @@ class LineChart(QWidget):
             x2, y2 = points[index + 1]
             painter.drawLine(int(x1), int(y1), int(x2), int(y2))
 
+        label_step = max(1, math.ceil(len(self.data) / 12))
         for index, ((label, seconds), (x, y)) in enumerate(zip(self.data, points)):
             painter.setBrush(accent_color if seconds else QColor(self.grid_color))
             painter.setPen(Qt.PenStyle.NoPen)
             point_size = 9 if seconds else 5
             painter.drawEllipse(QRectF(x - point_size / 2, y - point_size / 2, point_size, point_size))
+
+            should_draw_label = (
+                len(self.data) <= 16
+                or index == 0
+                or index == len(self.data) - 1
+                or index % label_step == 0
+            )
+            if not should_draw_label:
+                continue
 
             painter.setPen(muted_color)
             label_text = metrics.elidedText(label, Qt.TextElideMode.ElideRight, 34)
@@ -473,6 +641,7 @@ class LineChart(QWidget):
         )
 
 class WeeklyActivityHeatmap(QWidget):
+    cell_clicked = Signal(int, int)
     DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     BLOCKS = [
         ("12-4", "AM", "12 AM-4 AM"),
@@ -490,6 +659,7 @@ class WeeklyActivityHeatmap(QWidget):
         self.highlight_day_index: int | None = None
         self.highlight_block_index: int | None = None
         self.cell_tooltips: list[tuple[QRectF, str]] = []
+        self.cell_regions: list[tuple[QRectF, int, int]] = []
         self.accent_color = "#2377b9"
         self.text_color = "#172033"
         self.muted_color = "#667085"
@@ -497,6 +667,7 @@ class WeeklyActivityHeatmap(QWidget):
         self.setMinimumHeight(290)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_data(self, data: dict[tuple[int, int], int]) -> None:
         self.data = data
@@ -534,6 +705,16 @@ class WeeklyActivityHeatmap(QWidget):
                 return
         QToolTip.hideText()
 
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            point = event.position()
+            for rect, row, column in self.cell_regions:
+                if rect.contains(point):
+                    self.cell_clicked.emit(row, column)
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
     def leaveEvent(self, event) -> None:
         QToolTip.hideText()
         super().leaveEvent(event)
@@ -544,6 +725,7 @@ class WeeklyActivityHeatmap(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.cell_tooltips = []
+        self.cell_regions = []
 
         text_color = QColor(self.text_color)
         muted_color = QColor(self.muted_color)
@@ -614,8 +796,12 @@ class WeeklyActivityHeatmap(QWidget):
                 painter.setBrush(cell_color)
                 painter.drawRoundedRect(rect, 5, 5)
 
-                tooltip = f"{day}, {tooltip_label}: {format_duration(seconds) if seconds else '0s'}"
+                tooltip = (
+                    f"{day}, {tooltip_label}: {format_duration(seconds) if seconds else '0s'}\n"
+                    "Click to view sessions"
+                )
                 self.cell_tooltips.append((rect, tooltip))
+                self.cell_regions.append((rect, row, column))
 
         total_seconds = sum(self.data.values())
         painter.setFont(self.font())
@@ -628,6 +814,7 @@ class WeeklyActivityHeatmap(QWidget):
 
 
 class MonthlyActivityHeatmap(QWidget):
+    cell_clicked = Signal(int)
     DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
     def __init__(self) -> None:
@@ -636,6 +823,7 @@ class MonthlyActivityHeatmap(QWidget):
         self.month_start = None
         self.highlight_day: int | None = None
         self.cell_tooltips: list[tuple[QRectF, str]] = []
+        self.cell_regions: list[tuple[QRectF, int]] = []
         self.accent_color = "#2377b9"
         self.text_color = "#172033"
         self.muted_color = "#667085"
@@ -643,6 +831,7 @@ class MonthlyActivityHeatmap(QWidget):
         self.setMinimumHeight(290)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_data(self, data: dict[int, int]) -> None:
         self.data = data
@@ -674,6 +863,16 @@ class MonthlyActivityHeatmap(QWidget):
                 return
         QToolTip.hideText()
 
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            point = event.position()
+            for rect, day in self.cell_regions:
+                if rect.contains(point):
+                    self.cell_clicked.emit(day)
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
     def leaveEvent(self, event) -> None:
         QToolTip.hideText()
         super().leaveEvent(event)
@@ -693,6 +892,7 @@ class MonthlyActivityHeatmap(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.cell_tooltips = []
+        self.cell_regions = []
 
         text_color = QColor(self.text_color)
         muted_color = QColor(self.muted_color)
@@ -702,7 +902,7 @@ class MonthlyActivityHeatmap(QWidget):
 
         if self.month_start is None or chart_rect.width() <= 0 or chart_rect.height() <= 0:
             painter.setPen(muted_color)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No monthly activity yet")
+            draw_empty_state(painter, self.rect(), "No monthly activity yet")
             return
 
         cell_gap = 6
@@ -752,8 +952,12 @@ class MonthlyActivityHeatmap(QWidget):
             painter.drawText(rect.adjusted(6, 4, -6, -4), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft, str(day))
 
             tooltip_date = self.month_start.replace(day=day).strftime("%b %d, %Y")
-            tooltip = f"{tooltip_date}: {format_duration(seconds) if seconds else '0s'}"
+            tooltip = (
+                f"{tooltip_date}: {format_duration(seconds) if seconds else '0s'}\n"
+                "Click to view sessions"
+            )
             self.cell_tooltips.append((rect, tooltip))
+            self.cell_regions.append((rect, day))
 
         total_seconds = sum(self.data.values())
         painter.setFont(self.font())
@@ -772,6 +976,7 @@ class GameCard(QFrame):
     cover_width = COVER_SIZES["Medium"][0]
     cover_height = COVER_SIZES["Medium"][1]
     show_titles = True
+    show_ratings = False
 
     @classmethod
     def set_cover_size(cls, size_name: str) -> None:
@@ -780,6 +985,10 @@ class GameCard(QFrame):
     @classmethod
     def set_show_titles(cls, show_titles: bool) -> None:
         cls.show_titles = show_titles
+
+    @classmethod
+    def set_show_ratings(cls, show_ratings: bool) -> None:
+        cls.show_ratings = show_ratings
 
     @classmethod
     def card_width(cls) -> int:
@@ -794,24 +1003,32 @@ class GameCard(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.cover = self.build_cover(game)
+        self.has_cover_image = not bool(self.cover.property("placeholder"))
         self.title_label = QLabel(game.title)
         self.title_label.setObjectName("gameTitle")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label.setWordWrap(True)
         self.title_label.setFixedWidth(self.cover_width)
         self.title_label.setVisible(self.show_titles)
+        self.rating_label = QLabel(rating_stars_text(game.rating))
+        self.rating_label.setObjectName("gameRating")
+        self.rating_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.rating_label.setFixedWidth(self.cover_width)
+        self.rating_label.setVisible(self.show_ratings)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(CARD_INNER_MARGIN, CARD_INNER_MARGIN, CARD_INNER_MARGIN, CARD_INNER_MARGIN)
-        layout.setSpacing(10 if self.show_titles else 0)
+        layout.setSpacing(6 if self.show_titles or self.show_ratings else 0)
         layout.addWidget(self.cover)
         layout.addWidget(self.title_label)
+        layout.addWidget(self.rating_label)
 
     def build_cover(self, game: Game) -> QLabel:
-        cover = QLabel(self.cover_placeholder_text(game.category))
+        cover = QLabel(self.cover_placeholder_text(game))
         cover.setObjectName("cover")
         cover.setProperty("placeholder", True)
         cover.setProperty("selected", False)
+        cover.setTextFormat(Qt.TextFormat.RichText)
         cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
         cover.setWordWrap(True)
         cover.setFixedSize(self.cover_width, self.cover_height)
@@ -834,11 +1051,15 @@ class GameCard(QFrame):
 
         return cover
 
-    def cover_placeholder_text(self, category: str) -> str:
-        text = category.strip() or "Uncategorized"
-        if text == "Uncategorized":
-            return "Un-\ncategorized"
-        return text
+    def cover_placeholder_text(self, game: Game) -> str:
+        title = game.title.strip() or "Untitled Game"
+        category = game.category.strip() or "Uncategorized"
+        return (
+            "<div align='center'>"
+            f"<div style='font-weight:700;'>{escape(title)}</div>"
+            f"<div style='font-weight:400; margin-top:8px;'>{escape(category)}</div>"
+            "</div>"
+        )
 
     def fit_cover_placeholder_text(self, cover: QLabel) -> None:
         text = cover.text().strip()
@@ -852,7 +1073,6 @@ class GameCard(QFrame):
         for point_size in range(24, 8, -1):
             test_font = QFont(font)
             test_font.setPointSize(point_size)
-            test_font.setBold(True)
             metrics = QFontMetrics(test_font)
             bounds = metrics.boundingRect(available, flags, text)
             if bounds.width() <= available.width() and bounds.height() <= available.height():
@@ -1217,21 +1437,35 @@ class GameList(QTableWidget):
     game_context_requested = Signal(object, object)
 
     def __init__(self, games: list[Game]) -> None:
-        super().__init__(0, 6)
+        super().__init__(0, 7)
         self.games: list[Game] = []
         self.setObjectName("gameList")
-        self.setHorizontalHeaderLabels(["", "Favorite", "Title", "Category", "Last Played", "Executable"])
+        self.setHorizontalHeaderLabels(["", "Favorite", "Title", "My Rating", "Category", "Last Played", "Executable"])
         self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.verticalHeader().setVisible(False)
-        self.horizontalHeader().setStretchLastSection(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.horizontalHeader().setStretchLastSection(False)
+        self.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.setIconSize(QSize(24, 24))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.itemSelectionChanged.connect(self.emit_selected_game)
         self.itemDoubleClicked.connect(self.emit_double_clicked_game)
         self.customContextMenuRequested.connect(self.emit_context_menu_game)
         self.set_games(games)
+
+    def configure_columns(self) -> None:
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        self.setColumnWidth(0, 34)
+        self.setColumnWidth(6, 240)
 
     def set_games(self, games: list[Game]) -> None:
         self.blockSignals(True)
@@ -1246,16 +1480,32 @@ class GameList(QTableWidget):
             title_font = QFont()
             title_font.setBold(True)
             title_item.setFont(title_font)
+            title_item.setToolTip(game.title)
+
+            favorite_item = QTableWidgetItem("Yes" if game.favorite else "")
+            favorite_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            rating_item = QTableWidgetItem(format_rating_value(game.rating))
+            rating_item.setToolTip(rating_stars_text(game.rating))
+
+            category_item = QTableWidgetItem(game.category)
+            category_item.setToolTip(game.category)
+
+            last_played_text = format_short_date(game.last_played) or "Never"
+            last_played_item = QTableWidgetItem(last_played_text)
+
+            executable_item = QTableWidgetItem(game.executable)
+            executable_item.setToolTip(game.executable)
 
             self.setItem(row, 0, icon_item)
-            self.setItem(row, 1, QTableWidgetItem("Yes" if game.favorite else ""))
+            self.setItem(row, 1, favorite_item)
             self.setItem(row, 2, title_item)
-            self.setItem(row, 3, QTableWidgetItem(game.category))
-            self.setItem(row, 4, QTableWidgetItem(format_last_played(game.last_played)))
-            self.setItem(row, 5, QTableWidgetItem(game.executable))
+            self.setItem(row, 3, rating_item)
+            self.setItem(row, 4, category_item)
+            self.setItem(row, 5, last_played_item)
+            self.setItem(row, 6, executable_item)
 
-        self.resizeColumnsToContents()
-        self.setColumnWidth(0, 34)
+        self.configure_columns()
         self.blockSignals(False)
 
     def select_game(self, game: Game) -> None:

@@ -2,7 +2,9 @@
 
 Desktop game library manager built with Python and PySide6.
 
-Current version: `0.2.0`
+Current version: `1.4.0`
+
+Lightweight Game Manager is a local-first Windows game launcher and library tracker. It can organize `.exe` games, launch them, track playtime, keep archived history after games are removed, and export/import backup data without requiring a cloud account.
 
 ## Run
 
@@ -28,36 +30,24 @@ Distribute the whole `dist\LightweightGameManager` folder, not only the `.exe`, 
 
 ## Current Features
 
-- Responsive game grid
-- Grid and list view modes
-- Executable icons in List View
-- Search and category filters
-- Name and recently added sorting
-- Recently Played filter and Last Played sorting
-- Favorites filter and favorite toggle
-- Category rename and remove actions
-- Context-aware empty states
-- Selected game details strip
-- Double-click to launch games
-- Basic right-click context menu
-- Open selected game folder from context menu
-- Change, open, and remove game covers from context menu
-- Per-game launch arguments
-- Optional per-game run as administrator setting
-- Backup export/import from Settings > Library
-- Settings dialog with Library, Appearance, and About tabs
-- Live accent color setting
-- Light/Dark/System theme setting
-- Live cover size setting for grid cards, including Compact mode
-- Add Game dialog for selecting a `.exe`
-- Editable category dropdown in Add/Edit dialog
-- Web search shortcut for cover images
-- Optional cover image support
-- Edit and remove selected games
-- Selectable game cards
-- Launch selected game executable
-- Admin/UAC launch fallback for games that require elevation
-- Local library saved to `data/games.json`
+- Local game library saved as JSON
+- Add, edit, remove, favorite, and archive games
+- Responsive grid view and compact list view
+- Search, category filters, library filters, and sort modes
+- Cover image support with change/open/remove actions
+- Game status, My Rating, notes, and details window
+- Double-click launch and right-click context actions
+- Per-game launch arguments and optional admin launch
+- Windows UAC fallback for games that require elevation
+- Playtime tracking with sessions, launch count, average session, and last played
+- Focused Playtime Tracking page for one game at a time
+- Statistics dashboard with charts, donut graphs, heatmaps, and click-through detail windows
+- Archived game history so removed games can still appear in statistics
+- Backup & Restore tools for full library and selected games
+- Merge/overwrite restore modes for playtime history
+- Backup health checks, history, restore points, and protected game records
+- Appearance settings for theme, accent color, cover size, spacing, card titles, and smooth scrolling
+- System tray behavior while tracking games
 - App settings saved to `data/settings.json`
 
 ## Project Structure
@@ -72,5 +62,19 @@ Distribute the whole `dist\LightweightGameManager` folder, not only the `.exe`, 
 - `styles.py` - Qt stylesheet
 - `assets/app_icon.png` - app window icon
 - `assets/gear.png` - settings gear icon
+- `assets/playtime/` - Playtime Tracking stat icons
+- `assets/statistics/` - Statistics stat icons
+- `assets/backup&restore/` - Backup & Restore stat icons
 - `build.ps1` - PyInstaller build script
 - `Lightweight Game Manager.spec` - PyInstaller build configuration
+
+## Release Checklist
+
+Before publishing a GitHub release:
+
+1. Run the compile check.
+2. Run `.\build.ps1`.
+3. Open `dist\LightweightGameManager\LightweightGameManager.exe`.
+4. Confirm the app icon, Playtime icons, Statistics icons, and Backup & Restore icons load.
+5. Confirm the app can launch from the `dist` folder.
+6. Zip the whole `dist\LightweightGameManager` folder, not only the `.exe`.
