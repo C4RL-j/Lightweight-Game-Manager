@@ -3,6 +3,8 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from html import escape
 from pathlib import Path
@@ -17,6 +19,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -34,6 +37,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -52,7 +56,13 @@ from dialogs import (
     StatusGamesDialog,
     game_icon_or_question,
 )
-from models import DEFAULT_GAME_STATUS, GAME_STATUS_OPTIONS, Game
+from models import (
+    DEFAULT_GAME_STATUS,
+    GAME_STATUS_COLORS,
+    GAME_STATUS_EMOJI,
+    GAME_STATUS_OPTIONS,
+    Game,
+)
 from storage import (
     ARCHIVE_FILE,
     BACKUPS_DIR,
@@ -64,6 +74,7 @@ from storage import (
     backup_game_preview,
     export_backup,
     export_game_backup,
+    game_from_dict,
     import_backup,
     load_tracking_checkpoints,
     load_archived_game_records,
@@ -72,6 +83,7 @@ from storage import (
     load_games,
     load_settings,
     restore_archived_game_data,
+    restore_game_dict,
     restore_game_backup,
     save_archived_games,
     save_games,
@@ -82,7 +94,7 @@ from storage import (
     validate_backup,
 )
 from styles import accent_tokens, build_stylesheet, theme_tokens
-from utils import build_app_icon, build_gear_icon, build_heart_icon, build_tracking_icon, format_duration, format_last_played, format_short_date, rating_stars_text, resource_path, tinted_icon
+from utils import build_app_icon, build_gear_icon, build_heart_icon, build_tracking_icon, format_duration, format_last_played, format_short_date, format_rating_value, populate_rating_combo, rating_color, rating_stars_text, resource_path, tinted_icon
 from widgets import (
     DonutChart,
     GameCard,
@@ -95,6 +107,7 @@ from widgets import (
     MonthlyActivityHeatmap,
     PlaytimeBarChart,
     SmoothScrollArea,
+    StatusBadgeLabel,
     WeeklyActivityHeatmap,
     executable_icon,
 )
@@ -102,6 +115,17 @@ from widgets import (
 
 FILTER_SENTINEL = object()
 ACTION_GREEN = "#22c55e"
+RESTART_TRACKING_POLL_SECONDS = 2
+class SortableTableWidgetItem(QTableWidgetItem):
+    def __init__(self, text: str, sort_key: object | None = None) -> None:
+        super().__init__(text)
+        self.sort_key = sort_key if sort_key is not None else text.casefold()
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        other_key = getattr(other, "sort_key", other.text().casefold())
+        return self.sort_key < other_key
+
+
 DEFAULT_CATEGORY_OPTIONS = [
     "Action",
     "Action-Adventure",
@@ -115,13 +139,6 @@ DEFAULT_CATEGORY_OPTIONS = [
     "Open-World",
     "Survival and Horror",
 ]
-STATUS_COLORS = {
-    "Backlog": "#f97316",
-    "Playing": "#2377b9",
-    "Completed": "#22c55e",
-    "On Hold": "#a855f7",
-    "Dropped": "#ef4444",
-}
 CATEGORY_COLORS = [
     "#2377b9",
     "#22c55e",
@@ -326,6 +343,7 @@ class MainWindow(QMainWindow):
         self.fullscreen_exit_button: QPushButton | None = None
         self.favorite_button: QPushButton | None = None
         self.details_button: QPushButton | None = None
+        self._game_details_dialog_open = False
         self.edit_button: QPushButton | None = None
         self.locate_exe_button: QPushButton | None = None
         self.remove_button: QPushButton | None = None
@@ -588,6 +606,10 @@ class MainWindow(QMainWindow):
         self.library_toolbar = toolbar_container
         layout.addWidget(toolbar_container)
 
+        self.main_header_icon = QLabel()
+        self.main_header_icon.setObjectName("mainHeaderIcon")
+        self.main_header_icon.setFixedSize(24, 24)
+        self.main_header_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.main_header_title = QLabel("All Games")
         self.main_header_title.setObjectName("mainHeaderTitle")
         self.main_header_subtitle = QLabel("0 games in your library")
@@ -596,7 +618,13 @@ class MainWindow(QMainWindow):
         header = QVBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(4)
-        header.addWidget(self.main_header_title)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        title_row.addWidget(self.main_header_icon)
+        title_row.addWidget(self.main_header_title)
+        title_row.addStretch()
+        header.addLayout(title_row)
         header.addWidget(self.main_header_subtitle)
         layout.addLayout(header)
 
@@ -612,6 +640,8 @@ class MainWindow(QMainWindow):
 
         self.game_list = GameList(self.filtered_games())
         self.game_list.game_selected.connect(self.select_game)
+        self.game_list.rating_clicked.connect(self.open_game_details_for)
+        self.game_list.missing_executable_requested.connect(self.locate_game_executable)
         self.game_list.game_double_clicked.connect(self.launch_game_from_double_click)
         self.game_list.game_context_requested.connect(self.show_game_context_menu)
 
@@ -709,10 +739,9 @@ class MainWindow(QMainWindow):
         self.details_title_label.setObjectName("detailsTitle")
         self.details_category_label = QLabel("Category: -")
         self.details_category_label.setObjectName("detailsMeta")
-        self.details_status_label = QLabel("Status: -")
-        self.details_status_label.setObjectName("detailsMeta")
+        self.details_status_label = StatusBadgeLabel()
         self.details_rating_label = QLabel("My Rating: -")
-        self.details_rating_label.setObjectName("detailsMeta")
+        self.details_rating_label.setObjectName("detailsRating")
         self.details_favorite_label = QLabel("Favorite: -")
         self.details_favorite_label.setObjectName("detailsMeta")
         self.details_last_played_label = QLabel("Last played: -")
@@ -729,6 +758,7 @@ class MainWindow(QMainWindow):
         self.details_path_label = QLabel("Executable: -")
         self.details_path_label.setObjectName("detailsPath")
         self.details_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.details_path_label.setWordWrap(True)
 
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
@@ -765,6 +795,7 @@ class MainWindow(QMainWindow):
         content_layout.setSpacing(4)
         content_layout.addLayout(meta_row)
         content_layout.addLayout(stats_row)
+        content_layout.addWidget(self.details_path_label)
 
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(16, 8, 16, 8)
@@ -1318,14 +1349,16 @@ class MainWindow(QMainWindow):
                 icon_size=40,
             )
         )
-        library_row.addWidget(
-            self.playtime_stat_card(
-                "Archived Records",
-                self.backup_archived_count_label,
-                "assets/backup&restore/Archived Records.png",
-                icon_size=40,
-            )
+        archive_records_card = self.playtime_stat_card(
+            "Archived Records",
+            self.backup_archived_count_label,
+            "assets/backup&restore/Archived Records.png",
+            icon_size=40,
         )
+        archive_records_card.setCursor(Qt.CursorShape.PointingHandCursor)
+        archive_records_card.setToolTip("Open archived game records.")
+        archive_records_card.mousePressEvent = lambda event: self.open_backup_archive_records_dialog()
+        library_row.addWidget(archive_records_card)
         library_row.addWidget(
             self.playtime_stat_card(
                 "Save Folders",
@@ -2363,19 +2396,25 @@ class MainWindow(QMainWindow):
         if self.active_category is not None:
             title = self.active_category
             subtitle = f"{len(visible_games)} games in this category"
+            icon = color_dot_icon(category_color(self.active_category), 18)
         elif self.active_library_filter == "favorites":
             title = "Favorites"
             subtitle = f"{len(visible_games)} favorite games"
+            icon = self.sidebar_icon("favorites.png")
         elif self.active_library_filter == "recent":
             title = "Recently Played"
             subtitle = f"{len(visible_games)} recently played games"
+            icon = self.sidebar_icon("recently played.png")
         elif self.active_library_filter == "installed":
             title = "Installed Games"
             subtitle = f"{len(visible_games)} games with valid executable paths"
+            icon = self.sidebar_icon("installed.png")
         else:
             title = "All Games"
             subtitle = f"{len(visible_games)} games in your library"
+            icon = self.sidebar_icon("all games.png")
 
+        self.main_header_icon.setPixmap(icon.pixmap(22, 22))
         self.main_header_title.setText(title)
         self.main_header_subtitle.setText(subtitle)
 
@@ -3293,7 +3332,7 @@ class MainWindow(QMainWindow):
             return
 
         game = active_games[0]
-        icon = executable_icon(game.executable)
+        icon = executable_icon(game.executable, game.icon_path)
         self.tracking_icon_label.setVisible(not icon.isNull())
         self.tracking_icon_label.setPixmap(icon.pixmap(14, 14) if not icon.isNull() else QIcon().pixmap(14, 14))
         suffix = f" + {len(active_games) - 1} more" if len(active_games) > 1 else ""
@@ -3386,7 +3425,7 @@ class MainWindow(QMainWindow):
 
         for row_index, (game, game_total, session_count, longest_session) in enumerate(rows):
             game_item = QTableWidgetItem(game.title)
-            game_item.setIcon(game_icon_or_question(game.executable))
+            game_item.setIcon(game_icon_or_question(game.executable, cached_icon_path=game.icon_path))
             playtime_item = QTableWidgetItem(format_duration(game_total))
             sessions_item = QTableWidgetItem(str(session_count))
             longest_item = QTableWidgetItem(format_duration(longest_session))
@@ -3492,7 +3531,7 @@ class MainWindow(QMainWindow):
                 ended_at = started_at + timedelta(seconds=duration_seconds)
 
             game_item = QTableWidgetItem(game.title)
-            game_item.setIcon(game_icon_or_question(game.executable))
+            game_item.setIcon(game_icon_or_question(game.executable, cached_icon_path=game.icon_path))
             date_item = QTableWidgetItem(started_at.strftime("%Y-%m-%d") if started_at else "-")
             start_item = QTableWidgetItem(started_at.strftime("%I:%M %p") if started_at else "-")
             end_item = QTableWidgetItem(ended_at.strftime("%I:%M %p") if ended_at else "-")
@@ -4052,7 +4091,7 @@ class MainWindow(QMainWindow):
             if self.statistics_status_chart is not None:
                 self.statistics_status_chart.set_data(
                     [
-                        (status, count, STATUS_COLORS.get(status, "#64748b"))
+                        (status, count, GAME_STATUS_COLORS.get(status, "#64748b"))
                         for status, count in chart_status_rows
                     ],
                     center_title="Games",
@@ -4060,8 +4099,8 @@ class MainWindow(QMainWindow):
             self.statistics_status_table.setRowCount(len(table_status_rows))
             for row, (status, count) in enumerate(table_status_rows):
                 percent = (count / status_total_games * 100) if status_total_games else 0
-                status_item = QTableWidgetItem(status)
-                status_item.setIcon(color_dot_icon(STATUS_COLORS.get(status, "#64748b")))
+                status_item = QTableWidgetItem(f"{GAME_STATUS_EMOJI.get(status, '•')}  {status}")
+                status_item.setIcon(color_dot_icon(GAME_STATUS_COLORS.get(status, "#64748b")))
                 status_item.setToolTip(status)
                 count_item = QTableWidgetItem(str(count))
                 count_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -4087,7 +4126,7 @@ class MainWindow(QMainWindow):
                 self.set_statistics_empty_row(self.statistics_most_played_table, "No playtime data yet")
             for row, game in enumerate(most_played):
                 game_item = QTableWidgetItem(game.title)
-                game_item.setIcon(executable_icon(game.executable))
+                game_item.setIcon(executable_icon(game.executable, game.icon_path))
                 self.statistics_most_played_table.setItem(row, 0, game_item)
                 self.statistics_most_played_table.setItem(row, 1, QTableWidgetItem(format_duration(game.total_play_seconds)))
                 self.statistics_most_played_table.setItem(row, 2, QTableWidgetItem(str(game.launch_count)))
@@ -4103,7 +4142,7 @@ class MainWindow(QMainWindow):
                 started_at = self.parse_session_time(session.get("started_at", ""))
                 duration_seconds = int(session.get("duration_seconds", 0))
                 game_item = QTableWidgetItem(game.title)
-                game_item.setIcon(executable_icon(game.executable))
+                game_item.setIcon(executable_icon(game.executable, game.icon_path))
                 self.statistics_recent_table.setItem(row, 0, game_item)
                 self.statistics_recent_table.setItem(
                     row,
@@ -4217,12 +4256,453 @@ class MainWindow(QMainWindow):
         table.setRowCount(len(self.games))
         for row, game in enumerate(sorted(self.games, key=lambda item: item.title.casefold())):
             title_item = QTableWidgetItem(game.title)
-            title_item.setIcon(executable_icon(game.executable))
+            title_item.setIcon(executable_icon(game.executable, game.icon_path))
             table.setItem(row, 0, title_item)
             table.setItem(row, 1, self.backup_status_item(game.executable, file_expected=True))
             table.setItem(row, 2, self.backup_status_item(game.cover, file_expected=True, optional=True))
             table.setItem(row, 3, self.backup_status_item(game.save_folder, folder_expected=True, optional=True))
         table.resizeColumnsToContents()
+
+    def datetime_sort_key(self, value: str) -> float:
+        if not isinstance(value, str) or not value:
+            return float("-inf")
+        parsed = self.parse_session_time(value)
+        if parsed is None:
+            return float("-inf")
+        try:
+            return parsed.timestamp()
+        except (OSError, OverflowError, ValueError):
+            return float("-inf")
+
+    def sorted_archived_records(self) -> list[dict]:
+        return sorted(
+            load_archived_games(),
+            key=lambda item: (
+                self.datetime_sort_key(item.get("removed_at", "")),
+                (item.get("title") or "").casefold(),
+            ),
+            reverse=True,
+        )
+
+    def populate_backup_archive_records_table(self, table: QTableWidget, records: list[dict]) -> None:
+        sorting_was_enabled = table.isSortingEnabled()
+        sort_section = table.horizontalHeader().sortIndicatorSection()
+        sort_order = table.horizontalHeader().sortIndicatorOrder()
+        table.setSortingEnabled(False)
+        table.clearSpans()
+        table.setRowCount(len(records))
+
+        for row, record in enumerate(records):
+            title = record.get("title", "Untitled Game")
+            status = record.get("status", DEFAULT_GAME_STATUS)
+            category = record.get("category", "Uncategorized") or "Uncategorized"
+
+            title_item = SortableTableWidgetItem(title, title.casefold())
+            title_item.setIcon(
+                game_icon_or_question(
+                    record.get("executable", ""),
+                    cached_icon_path=record.get("icon_path", ""),
+                )
+            )
+            title_item.setData(Qt.ItemDataRole.UserRole, record)
+
+            status_item = SortableTableWidgetItem(
+                f"{GAME_STATUS_EMOJI.get(status, '•')}  {status}", status.casefold()
+            )
+            status_item.setToolTip(status)
+            status_item.setData(Qt.ItemDataRole.UserRole, record)
+
+            playtime_seconds = int(record.get("total_play_seconds", 0) or 0)
+            playtime_item = SortableTableWidgetItem(
+                format_duration(playtime_seconds), playtime_seconds
+            )
+            playtime_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            playtime_item.setData(Qt.ItemDataRole.UserRole, record)
+
+            launch_count = int(record.get("launch_count", 0) or 0)
+            launches_item = SortableTableWidgetItem(str(launch_count), launch_count)
+            launches_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            launches_item.setData(Qt.ItemDataRole.UserRole, record)
+
+            last_played = record.get("last_played", "")
+            last_played_item = SortableTableWidgetItem(
+                format_last_played(last_played) or "Never",
+                self.datetime_sort_key(last_played),
+            )
+            last_played_item.setData(Qt.ItemDataRole.UserRole, record)
+
+            removed_at = record.get("removed_at", "")
+            removed_item = SortableTableWidgetItem(
+                self.format_backup_timestamp(removed_at), self.datetime_sort_key(removed_at)
+            )
+            removed_item.setData(Qt.ItemDataRole.UserRole, record)
+
+            category_item = SortableTableWidgetItem(category, category.casefold())
+            category_item.setData(Qt.ItemDataRole.UserRole, record)
+
+            table.setItem(row, 0, title_item)
+            table.setItem(row, 1, status_item)
+            table.setItem(row, 2, category_item)
+            table.setItem(row, 3, playtime_item)
+            table.setItem(row, 4, launches_item)
+            table.setItem(row, 5, last_played_item)
+            table.setItem(row, 6, removed_item)
+
+        if not records:
+            table.setRowCount(1)
+            empty_item = QTableWidgetItem("No archived games yet.")
+            empty_item.setFlags(empty_item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+            empty_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            table.setItem(0, 0, empty_item)
+            table.setSpan(0, 0, 1, table.columnCount())
+
+        if sorting_was_enabled:
+            table.setSortingEnabled(True)
+            table.sortItems(
+                sort_section if sort_section >= 0 else 0,
+                sort_order,
+            )
+
+    def backup_archive_record_for_table_row(self, table: QTableWidget, row: int) -> dict | None:
+        if row < 0:
+            return None
+
+        item = table.item(row, 0)
+        if item is None:
+            return None
+
+        record = item.data(Qt.ItemDataRole.UserRole)
+        return record if isinstance(record, dict) else None
+
+    def show_backup_archive_record_details_from_table(self, table: QTableWidget, row: int) -> None:
+        record = self.backup_archive_record_for_table_row(table, row)
+        if not record:
+            return
+
+        GameDetailsDialog(game_from_dict(record), self).exec()
+
+    def save_archive_record_changes(self, original_record: dict, changes: dict) -> bool:
+        original_game = game_from_dict(original_record)
+        archived_games = load_archived_games()
+        for archived_game in archived_games:
+            if not archived_game_matches(original_game, archived_game):
+                continue
+
+            archived_game.update(changes)
+            save_archived_games(archived_games)
+            self.after_archive_records_changed()
+            return True
+
+        QMessageBox.warning(
+            self,
+            "Edit Archive Record",
+            f"Could not find archived data for '{original_game.title}'.",
+        )
+        return False
+
+    def remove_archive_record_from_backup(self, record: dict) -> bool:
+        game = game_from_dict(record)
+        answer = QMessageBox.question(
+            self,
+            "Remove Record",
+            f"Remove archive record for '{game.title}'?\n\nThis removes the archived history record from this app.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+
+        archived_games = load_archived_games()
+        remaining_games = [
+            archived_game
+            for archived_game in archived_games
+            if not archived_game_matches(game, archived_game)
+        ]
+        if len(remaining_games) == len(archived_games):
+            QMessageBox.warning(
+                self,
+                "Remove Record",
+                f"Could not find archived data for '{game.title}'.",
+            )
+            return False
+
+        save_archived_games(remaining_games)
+        self.after_archive_records_changed()
+        return True
+
+    def merge_archive_record_to_library(self, record: dict) -> bool:
+        archived_game = game_from_dict(record)
+        match_index = next(
+            (
+                index
+                for index, game in enumerate(self.games)
+                if archived_game_matches(game, record)
+            ),
+            None,
+        )
+        if match_index is None:
+            QMessageBox.information(
+                self,
+                "Merge To Library",
+                "No matching active game was found.\n\nAdd the game to your library first, then merge this archive record.",
+            )
+            return False
+
+        active_game = self.games[match_index]
+        answer = QMessageBox.question(
+            self,
+            "Merge To Library",
+            (
+                f"Merge archived history from '{archived_game.title}' into '{active_game.title}'?\n\n"
+                "This combines playtime sessions and updates status, category, My Rating, and notes. "
+                "The active executable path will stay unchanged."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+
+        before_playtime = int(active_game.total_play_seconds or 0)
+        before_launches = int(active_game.launch_count or 0)
+        restored_data, stats = restore_game_dict(
+            asdict(active_game),
+            record,
+            {
+                "metadata": False,
+                "cover": False,
+                "save_files": False,
+                "playtime": True,
+                "playtime_mode": "merge",
+                "notes_status": True,
+                "executable": False,
+            },
+        )
+        restored_data["category"] = self.canonical_category(record.get("category", active_game.category))
+        restored_data["rating"] = float(record.get("rating", active_game.rating) or 0)
+        restored_data["notes"] = record.get("notes", active_game.notes)
+        status = record.get("status", active_game.status)
+        restored_data["status"] = status if status in GAME_STATUS_OPTIONS else active_game.status
+
+        merged_game = game_from_dict(restored_data)
+        after_playtime = int(merged_game.total_play_seconds or 0)
+        after_launches = int(merged_game.launch_count or 0)
+        self.games[match_index] = merged_game
+        if self.selected_game is active_game:
+            self.selected_game = merged_game
+
+        self.unhide_category(merged_game.category)
+        self.invalidate_playtime_source_cache()
+        save_games(self.games)
+        self.rebuild_category_rows()
+        self.refresh_library_view()
+        self.update_details_panel()
+        if self.active_library_filter == "backup":
+            self.refresh_backup_page()
+        if self.active_library_filter == "playtime":
+            self.focus_playtime_game(merged_game, refresh=False)
+            self.refresh_playtime_page()
+        if self.active_library_filter == "statistics":
+            self.refresh_statistics_page(force=True)
+
+        sessions_added = stats.get("sessions_added", 0)
+        sessions_skipped = stats.get("sessions_skipped", 0)
+        if sessions_added == 0 and before_playtime == after_playtime and before_launches == after_launches:
+            summary = (
+                f"Archive record checked for '{merged_game.title}'.\n\n"
+                "No visible playtime change was made because the archived play session is already in the active game "
+                "or the active game already has a higher total.\n\n"
+            )
+        else:
+            summary = f"Merged archive record into '{merged_game.title}'.\n\n"
+
+        QMessageBox.information(
+            self,
+            "Merge To Library",
+            (
+                summary +
+                f"Playtime: {format_duration(before_playtime)} -> {format_duration(after_playtime)}\n"
+                f"Launches: {before_launches} -> {after_launches}\n"
+                f"Sessions added: {sessions_added}\n"
+                f"Duplicate sessions skipped: {sessions_skipped}"
+            ),
+        )
+        return True
+
+    def after_archive_records_changed(self) -> None:
+        self.invalidate_playtime_source_cache()
+        self.statistics_dirty = True
+        self.refresh_backup_page()
+        if self.active_library_filter == "statistics":
+            self.refresh_statistics_page(force=True)
+
+    def edit_backup_archive_record(self, record: dict) -> bool:
+        game = game_from_dict(record)
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Edit Archive Record - {game.title}")
+        dialog.setMinimumSize(520, 420)
+
+        title = QLabel(game.title)
+        title.setObjectName("settingsAboutTitle")
+        subtitle = QLabel("Edit archived metadata without restoring the game to your active library.")
+        subtitle.setObjectName("settingsNote")
+        subtitle.setWordWrap(True)
+
+        status_input = QComboBox()
+        status_input.addItems(GAME_STATUS_OPTIONS)
+        status_input.setCurrentText(game.status if game.status in GAME_STATUS_OPTIONS else DEFAULT_GAME_STATUS)
+
+        category_input = QComboBox()
+        category_input.setEditable(True)
+        category_input.addItems(self.category_options())
+        category_input.setCurrentText(game.category or "Uncategorized")
+
+        rating_input = QComboBox()
+        populate_rating_combo(rating_input, game.rating)
+
+        notes_input = QTextEdit()
+        notes_input.setMinimumHeight(120)
+        notes_input.setPlainText(game.notes or "")
+
+        form = QFormLayout()
+        form.addRow("Status", status_input)
+        form.addRow("Category", category_input)
+        form.addRow("My Rating", rating_input)
+        form.addRow("Notes", notes_input)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+
+        changes = {
+            "status": status_input.currentText() if status_input.currentText() in GAME_STATUS_OPTIONS else DEFAULT_GAME_STATUS,
+            "category": self.canonical_category(category_input.currentText()),
+            "rating": float(rating_input.currentData() or 0),
+            "notes": notes_input.toPlainText().strip(),
+        }
+        return self.save_archive_record_changes(record, changes)
+
+    def open_backup_archive_records_dialog(self) -> None:
+        records = self.sorted_archived_records()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Archive Records")
+        dialog.setMinimumSize(900, 520)
+
+        title = QLabel("Archive Records")
+        title.setObjectName("settingsAboutTitle")
+        subtitle = QLabel(
+            f"{len(records)} archived game record(s). Double-click a row to view details."
+            if records
+            else "No archived games yet."
+        )
+        subtitle.setObjectName("settingsNote")
+        subtitle.setWordWrap(True)
+
+        table = self.statistics_table(["Game", "Status", "Category", "Playtime", "Launches", "Last Played", "Removed"])
+        table.setMinimumHeight(360)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        table.horizontalHeader().setStretchLastSection(False)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        table.itemDoubleClicked.connect(
+            lambda item: self.show_backup_archive_record_details_from_table(table, item.row())
+        )
+        self.populate_backup_archive_records_table(table, records)
+        table.setSortingEnabled(True)
+        table.sortItems(6, Qt.SortOrder.DescendingOrder)
+
+        def selected_record() -> dict | None:
+            selected_rows = table.selectionModel().selectedRows()
+            if not selected_rows:
+                return None
+            return self.backup_archive_record_for_table_row(table, selected_rows[0].row())
+
+        def refresh_archive_window() -> None:
+            refreshed_records = self.sorted_archived_records()
+            subtitle.setText(
+                f"{len(refreshed_records)} archived game record(s). Double-click a row to view details."
+                if refreshed_records
+                else "No archived games yet."
+            )
+            self.populate_backup_archive_records_table(table, refreshed_records)
+
+        def view_selected_record() -> None:
+            record = selected_record()
+            if record is None:
+                QMessageBox.information(dialog, "Archive Records", "Select an archive record first.")
+                return
+            GameDetailsDialog(game_from_dict(record), dialog).exec()
+
+        def edit_selected_record() -> None:
+            record = selected_record()
+            if record is None:
+                QMessageBox.information(dialog, "Edit Record", "Select an archive record first.")
+                return
+            if self.edit_backup_archive_record(record):
+                refresh_archive_window()
+
+        def remove_selected_record() -> None:
+            record = selected_record()
+            if record is None:
+                QMessageBox.information(dialog, "Remove Record", "Select an archive record first.")
+                return
+            if self.remove_archive_record_from_backup(record):
+                refresh_archive_window()
+
+        def merge_selected_record() -> None:
+            record = selected_record()
+            if record is None:
+                QMessageBox.information(dialog, "Merge To Library", "Select an archive record first.")
+                return
+            self.merge_archive_record_to_library(record)
+
+        view_button = HoverButton("View Details")
+        view_button.clicked.connect(view_selected_record)
+        edit_button = HoverButton("Edit Record")
+        edit_button.clicked.connect(edit_selected_record)
+        merge_button = HoverButton("Merge To Library")
+        merge_button.clicked.connect(merge_selected_record)
+        remove_button = HoverButton("Remove Record")
+        remove_button.clicked.connect(remove_selected_record)
+
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(8)
+        action_row.addWidget(view_button)
+        action_row.addWidget(edit_button)
+        action_row.addWidget(merge_button)
+        action_row.addWidget(remove_button)
+        action_row.addStretch()
+
+        close_button = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close_button.rejected.connect(dialog.reject)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+        layout.addWidget(table, 1)
+        layout.addLayout(action_row)
+        layout.addWidget(close_button)
+        dialog.exec()
 
     def refresh_backup_history_table(self) -> None:
         if self.backup_history_table is None:
@@ -5257,10 +5737,11 @@ class MainWindow(QMainWindow):
         self.select_game(game)
 
         menu = QMenu(self)
-        launch_action = menu.addAction("Launch")
+        launch_action = menu.addAction("▶️  Launch")
         launch_action.setEnabled(bool(game.executable))
 
-        open_menu = menu.addMenu("Open")
+        menu.addSeparator()
+        open_menu = menu.addMenu("📂  Open")
         open_folder_action = open_menu.addAction("Game Folder")
         open_folder_action.setEnabled(bool(game.executable))
         open_save_folder_action = open_menu.addAction("Save Folder")
@@ -5268,13 +5749,14 @@ class MainWindow(QMainWindow):
         open_cover_action = open_menu.addAction("Cover")
         open_cover_action.setEnabled(bool(game.cover and Path(game.cover).exists()))
 
-        view_menu = menu.addMenu("View")
+        view_menu = menu.addMenu("👁️  View")
         details_action = view_menu.addAction("Game Details")
         playtime_details_action = view_menu.addAction("Playtime Details")
         view_sessions_action = view_menu.addAction("Play Sessions")
         view_sessions_action.setEnabled(bool(game.play_sessions))
 
-        edit_menu = menu.addMenu("Edit")
+        menu.addSeparator()
+        edit_menu = menu.addMenu("🛠️  Edit")
         edit_action = edit_menu.addAction("Game")
         locate_exe_action = edit_menu.addAction("Locate Executable")
         edit_notes_action = edit_menu.addAction("Notes")
@@ -5283,23 +5765,26 @@ class MainWindow(QMainWindow):
         remove_cover_action = edit_menu.addAction("Remove Cover")
         remove_cover_action.setEnabled(bool(game.cover))
 
-        status_menu = menu.addMenu("Set Status")
-        status_actions = {
-            status: status_menu.addAction(status)
-            for status in GAME_STATUS_OPTIONS
-        }
+        status_menu = menu.addMenu("🏷️  Set Status")
+        status_actions = {}
+        for status in GAME_STATUS_OPTIONS:
+            action = status_menu.addAction(f"{GAME_STATUS_EMOJI.get(status, '•')}  {status}")
+            action.setIcon(color_dot_icon(GAME_STATUS_COLORS[status]))
+            status_actions[status] = action
         for status, action in status_actions.items():
             action.setCheckable(True)
             action.setChecked(game.status == status)
 
-        favorite_text = "Remove Favorite" if game.favorite else "Add Favorite"
-        favorite_action = menu.addAction(favorite_text)
+        favorite_action = menu.addAction("❤️  Add Favorite")
 
-        backup_menu = menu.addMenu("Backup")
+        backup_menu = menu.addMenu("💾  Backup")
         backup_game_action = backup_menu.addAction("Backup This Game")
 
         menu.addSeparator()
-        danger_menu = menu.addMenu("Danger Zone")
+        archive_action = menu.addAction("📦  Archive Game")
+
+        menu.addSeparator()
+        danger_menu = menu.addMenu("⚠️  Danger Zone")
         clear_playtime_action = danger_menu.addAction("Clear Playtime Data")
         clear_playtime_action.setEnabled(bool(game.total_play_seconds or game.launch_count or game.play_sessions))
         remove_action = danger_menu.addAction("Remove Game")
@@ -5342,6 +5827,8 @@ class MainWindow(QMainWindow):
             self.toggle_selected_favorite()
         elif selected_action == backup_game_action:
             self.backup_selected_game()
+        elif selected_action == archive_action:
+            self.archive_selected_game()
         elif selected_action == remove_action:
             self.remove_selected_game()
 
@@ -5738,6 +6225,15 @@ class MainWindow(QMainWindow):
         GameCard.set_cover_size(self.settings.get("cover_size", "Medium"))
         GameCard.set_show_titles(self.settings.get("show_card_titles", True))
         GameCard.set_show_ratings(self.settings.get("show_card_ratings", False))
+        GameCard.animations_enabled = self.settings.get("show_animations", True)
+        GameCard.hover_scale_enabled = self.settings.get("show_card_hover_scale", True)
+        if not GameCard.hover_scale_enabled:
+            for card in self.findChildren(GameCard):
+                card.clear_card_scale()
+        if not GameCard.animations_enabled:
+            for card in self.findChildren(GameCard):
+                card.hover_animation.stop()
+                card.hoverProgress = 0.0
         GameGrid.set_spacing(
             int(self.settings.get("card_column_spacing", 26)),
             int(self.settings.get("card_row_spacing", 34)),
@@ -5799,6 +6295,34 @@ class MainWindow(QMainWindow):
         self.refresh_library_view()
         self.clear_selection()
 
+    def archive_selected_game(self) -> None:
+        if self.selected_game is None:
+            return
+
+        game = self.selected_game
+        answer = QMessageBox.question(
+            self,
+            "Archive Game",
+            (
+                f"Archive '{game.title}'? It will be removed from the active library, "
+                "while its play history and saved icon remain in Archive Records."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        archive_removed_game(game)
+        self.games.remove(game)
+        self.selected_game = None
+        self.invalidate_playtime_source_cache()
+        save_games(self.games)
+        self.rebuild_category_rows()
+        self.refresh_library_view()
+        self.clear_selection()
+        self.after_archive_records_changed()
+
     def clear_selection(self) -> None:
         self.selected_game = None
         self.update_details_panel()
@@ -5824,8 +6348,17 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Game Details", "Select a game first.")
             return
 
-        dialog = GameDetailsDialog(self.selected_game, self)
-        dialog.exec()
+        self.open_game_details_for(self.selected_game)
+
+    def open_game_details_for(self, game: Game) -> None:
+        if self._game_details_dialog_open:
+            return
+
+        self._game_details_dialog_open = True
+        try:
+            GameDetailsDialog(game, self).exec()
+        finally:
+            self._game_details_dialog_open = False
 
     def games_with_missing_executables(self) -> list[Game]:
         return [
@@ -5887,6 +6420,11 @@ class MainWindow(QMainWindow):
             "Locate Executable",
             f"Executable updated for '{self.selected_game.title}'.",
         )
+
+    def locate_game_executable(self, game: Game) -> None:
+        if self.selected_game is not game:
+            self.select_game(game)
+        self.locate_selected_game_executable()
 
     def open_selected_game_folder(self) -> None:
         if self.selected_game is None:
@@ -6028,9 +6566,10 @@ class MainWindow(QMainWindow):
             if self.details_category_label is not None:
                 self.details_category_label.setText("Category: -")
             if self.details_status_label is not None:
-                self.details_status_label.setText("Status: -")
+                self.details_status_label.set_status(None)
             if self.details_rating_label is not None:
                 self.details_rating_label.setText("My Rating: -")
+                self.details_rating_label.setStyleSheet(f"color: {rating_color(0)}; font-weight: 800;")
             if self.details_favorite_label is not None:
                 self.details_favorite_label.setText("Favorite: -")
             if self.details_last_played_label is not None:
@@ -6046,6 +6585,7 @@ class MainWindow(QMainWindow):
                 self.details_notes_label.setToolTip("")
             if self.details_path_label is not None:
                 self.details_path_label.setText("Executable: -")
+                self.details_path_label.setToolTip("")
             return
 
         game = self.selected_game
@@ -6055,9 +6595,12 @@ class MainWindow(QMainWindow):
             self.details_category_label.setText(f"Category: {game.category}")
         if self.details_status_label is not None:
             status = game.status if game.status in GAME_STATUS_OPTIONS else DEFAULT_GAME_STATUS
-            self.details_status_label.setText(f"Status: {status}")
+            self.details_status_label.set_status(status)
         if self.details_rating_label is not None:
-            self.details_rating_label.setText(f"My Rating: {rating_stars_text(game.rating)}")
+            self.details_rating_label.setText(f"My Rating: {format_rating_value(game.rating)}")
+            self.details_rating_label.setStyleSheet(
+                f"color: {rating_color(game.rating)}; font-weight: 800;"
+            )
         if self.details_favorite_label is not None:
             self.details_favorite_label.setText(f"Favorite: {'Yes' if game.favorite else 'No'}")
         if self.details_last_played_label is not None:
@@ -6083,8 +6626,9 @@ class MainWindow(QMainWindow):
                 self.details_notes_label.setText("Notes: No notes")
                 self.details_notes_label.setToolTip("Right-click this game and choose Edit Notes.")
         if self.details_path_label is not None:
-            executable = game.executable or "Not set"
+            executable = (game.executable or "").strip() or "Not set"
             self.details_path_label.setText(f"Executable: {executable}")
+            self.details_path_label.setToolTip(executable if executable != "Not set" else "")
 
     def toggle_selected_favorite(self) -> None:
         if self.selected_game is None:
@@ -6154,10 +6698,12 @@ class MainWindow(QMainWindow):
     def track_play_session(self, game: Game, started_at: datetime, process: subprocess.Popen) -> None:
         self.set_tracking_active(game)
         self.start_tracking_checkpoint(game, started_at)
+        executable_name = Path(game.executable).name
+        grace_seconds = int(game.restart_grace_seconds or 10) if game.track_restarts else 0
 
         def wait_for_exit() -> None:
             process.wait()
-            ended_at = datetime.now()
+            ended_at = self.wait_for_restart_grace_period(executable_name, grace_seconds)
             duration_seconds = max(0, int((ended_at - started_at).total_seconds()))
             self.play_session_finished.emit(
                 game,
@@ -6171,11 +6717,13 @@ class MainWindow(QMainWindow):
     def track_admin_play_session(self, game: Game, started_at: datetime, process_handle: int) -> None:
         self.set_tracking_active(game)
         self.start_tracking_checkpoint(game, started_at)
+        executable_name = Path(game.executable).name
+        grace_seconds = int(game.restart_grace_seconds or 10) if game.track_restarts else 0
 
         def wait_for_exit() -> None:
             ctypes.windll.kernel32.WaitForSingleObject(process_handle, 0xFFFFFFFF)
             ctypes.windll.kernel32.CloseHandle(process_handle)
-            ended_at = datetime.now()
+            ended_at = self.wait_for_restart_grace_period(executable_name, grace_seconds)
             duration_seconds = max(0, int((ended_at - started_at).total_seconds()))
             self.play_session_finished.emit(
                 game,
@@ -6185,6 +6733,47 @@ class MainWindow(QMainWindow):
             )
 
         threading.Thread(target=wait_for_exit, daemon=True).start()
+
+    def process_name_running(self, process_name: str) -> bool:
+        if sys.platform != "win32" or not process_name:
+            return False
+
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            result = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {process_name}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=creation_flags,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+        process_marker = f'"{process_name.casefold()}"'
+        return any(
+            line.strip().casefold().startswith(process_marker)
+            for line in result.stdout.splitlines()
+        )
+
+    def wait_for_restart_grace_period(self, executable_name: str, grace_seconds: int) -> datetime:
+        grace_seconds = max(0, int(grace_seconds or 0))
+        if grace_seconds <= 0:
+            return datetime.now()
+
+        deadline = time.monotonic() + grace_seconds
+        while time.monotonic() < deadline:
+            if not self.process_name_running(executable_name):
+                time.sleep(RESTART_TRACKING_POLL_SECONDS)
+                continue
+
+            # The launched process came back. Keep the same session alive until it fully stops again.
+            while self.process_name_running(executable_name):
+                time.sleep(RESTART_TRACKING_POLL_SECONDS)
+            deadline = time.monotonic() + grace_seconds
+
+        return datetime.now()
 
     def finish_play_session(
         self,

@@ -2,7 +2,7 @@
 
 Desktop game library manager built with Python and PySide6.
 
-Current version: `1.4.0`
+Current version: `1.4.1`
 
 Lightweight Game Manager is a local-first Windows game launcher and library tracker. It can organize `.exe` games, launch them, track playtime, keep archived history after games are removed, and export/import backup data without requiring a cloud account.
 
@@ -40,9 +40,13 @@ Distribute the whole `dist\LightweightGameManager` folder, not only the `.exe`, 
 - Per-game launch arguments and optional admin launch
 - Windows UAC fallback for games that require elevation
 - Playtime tracking with sessions, launch count, average session, and last played
+- Optional per-game restart tracking with a configurable grace period, so quickly reopening a game does not split one play session
 - Focused Playtime Tracking page for one game at a time
 - Statistics dashboard with charts, donut graphs, heatmaps, and click-through detail windows
-- Archived game history so removed games can still appear in statistics
+- Status emojis in the library's right-click status menu and archive records table
+- Optional eased hover highlights for game cards and buttons, controlled in Appearance settings
+- Optional 2.5% card enlargement on hover, with its own Appearance setting
+- Archived game history with sortable columns and tools to view, edit, remove, and merge records back into the active library
 - Backup & Restore tools for full library and selected games
 - Merge/overwrite restore modes for playtime history
 - Backup health checks, history, restore points, and protected game records

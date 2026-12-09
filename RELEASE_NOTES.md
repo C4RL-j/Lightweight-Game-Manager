@@ -1,3 +1,26 @@
+# Lightweight Game Manager 1.4.1
+
+## Highlights
+
+- Improved the library list view with clearer status and rating displays, centered values, and easier fixes for missing executables.
+- Added sortable archive records and archive actions from the game context menu.
+- Added configurable card hover easing and enlargement effects.
+- Added multi-source asynchronous game metadata lookup through Steam, PCGamingWiki, and Wikidata.
+- Refined the edit-game window and startup splash, and aligned the Windows executable icon with the LGM logo.
+- Improved playtime restart tracking and its configurable grace period.
+
+## Build
+
+Run:
+
+```powershell
+.\build.ps1
+```
+
+Release the whole `dist\LightweightGameManager` folder as a zip.
+
+---
+
 # Lightweight Game Manager 1.4.0
 
 ## Highlights
