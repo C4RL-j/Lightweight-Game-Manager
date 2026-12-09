@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QComboBox
 
 if sys.platform == "win32":
     import winreg
@@ -50,20 +51,49 @@ def format_duration(seconds: int) -> str:
     return f"{remaining_seconds}s"
 
 
-def rating_stars_text(rating: float) -> str:
-    rating = max(0.0, min(5.0, float(rating or 0)))
-    if rating <= 0:
-        return "☆☆☆☆☆ Not rated"
+RATING_VALUES = tuple(step / 2 for step in range(11))
 
-    full_stars = int(round(rating))
-    return f"{'★' * full_stars}{'☆' * (5 - full_stars)} {rating:.1f}/5"
+
+def normalize_rating(rating: float) -> float:
+    try:
+        value = float(rating or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    return round(max(0.0, min(5.0, value)) * 2) / 2
+
+
+def rating_color(rating: float) -> str:
+    value = normalize_rating(rating)
+    if value >= 4.5:
+        return "#4ade80"
+    if value >= 3.5:
+        return "#38bdf8"
+    if value >= 2.5:
+        return "#fbbf24"
+    if value >= 1.5:
+        return "#fb923c"
+    if value >= 0.5:
+        return "#f87171"
+    return "#6e7f91"
+
+
+def populate_rating_combo(combo: QComboBox, selected_rating: float = 0.0) -> None:
+    combo.clear()
+    combo.addItem("Unrated", 0.0)
+    for value in RATING_VALUES[1:]:
+        combo.addItem(f"{value:.1f}", value)
+    combo.setCurrentIndex(combo.findData(normalize_rating(selected_rating)))
+
+
+def rating_stars_text(rating: float) -> str:
+    return format_rating_value(rating)
 
 
 def format_rating_value(rating: float) -> str:
-    rating = max(0.0, min(5.0, float(rating or 0)))
+    rating = normalize_rating(rating)
     if rating <= 0:
         return "Not rated"
-    return f"{rating:.1f}/5"
+    return f"★ {rating:.1f}"
 
 
 def system_theme_name() -> str:

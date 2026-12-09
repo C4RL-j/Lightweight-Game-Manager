@@ -2,12 +2,14 @@ import math
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QFileInfo, Property, QEasingCurve, QPropertyAnimation, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QFileInfo, QPointF, Property, QEasingCurve, QPropertyAnimation, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFileIconProvider,
     QFrame,
+    QGraphicsEffect,
     QGridLayout,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
@@ -20,8 +22,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from models import Game
-from utils import format_duration, format_rating_value, format_short_date, rating_stars_text
+from models import (
+    GAME_STATUS_COLORS,
+    GAME_STATUS_EMOJI,
+    Game,
+)
+from utils import format_duration, format_rating_value, format_short_date, rating_color, rating_stars_text
 
 
 CARD_SPACING = 26
@@ -39,10 +45,64 @@ ICON_PROVIDER = QFileIconProvider()
 EMPTY_HELPER_TEXT = "Launch a game to start tracking"
 
 
-def executable_icon(path: str) -> QIcon:
+def executable_icon(path: str, cached_icon_path: str = "") -> QIcon:
+    if cached_icon_path and Path(cached_icon_path).is_file():
+        return QIcon(cached_icon_path)
     if not path or not Path(path).exists():
         return QIcon()
     return ICON_PROVIDER.icon(QFileInfo(path))
+
+
+class StatusBadgeLabel(QLabel):
+    def __init__(
+        self,
+        status: str | None = None,
+        parent: QWidget | None = None,
+        fill_cell: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("statusBadge")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._selected = False
+        if fill_cell:
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        else:
+            self.setFixedHeight(24)
+            self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.set_status(status)
+
+    def set_status(self, status: str | None) -> None:
+        if not status:
+            self.setText("Status: -")
+            self.setStyleSheet(
+                "QLabel#statusBadge { background: transparent; border: none; "
+                "color: #94a3b8; padding: 2px 0; font-size: 12px; font-weight: 600; }"
+            )
+            return
+
+        status_color = QColor(GAME_STATUS_COLORS.get(status, "#475569"))
+        self._status_background = (
+            f"rgba({status_color.red()}, {status_color.green()}, {status_color.blue()}, 52)"
+        )
+        self.setText(f"{GAME_STATUS_EMOJI.get(status, '•')}  {status}")
+        self.setToolTip(status)
+        self.setStyleSheet(
+            "QLabel#statusBadge { "
+            f"background-color: {'transparent' if self._selected else self._status_background}; "
+            "border: none; "
+            f"color: {'#071018' if self._selected else '#f8fafc'}; "
+            "border-radius: 0; padding: 0; font-size: 10px; font-weight: 700; }"
+        )
+
+    def set_selected(self, selected: bool) -> None:
+        if self._selected == selected:
+            return
+        self._selected = selected
+        self.set_status(self.toolTip())
+
+
+def status_badge_cell(status: str, parent: QWidget | None = None) -> QWidget:
+    return StatusBadgeLabel(status, parent, fill_cell=True)
 
 
 def draw_empty_state(painter: QPainter, rect: QRect, title: str, helper: str = EMPTY_HELPER_TEXT) -> None:
@@ -969,6 +1029,47 @@ class MonthlyActivityHeatmap(QWidget):
         )
 
 
+class CardScaleEffect(QGraphicsEffect):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._scale = 1.0
+
+    def boundingRectFor(self, rect: QRectF) -> QRectF:
+        extra_x = rect.width() * (self._scale - 1.0) / 2
+        extra_y = rect.height() * (self._scale - 1.0) / 2
+        return rect.adjusted(-extra_x, -extra_y, extra_x, extra_y)
+
+    def draw(self, painter: QPainter) -> None:
+        source_rect = self.sourceBoundingRect(Qt.CoordinateSystem.LogicalCoordinates)
+        pixmap = self.sourcePixmap(
+            Qt.CoordinateSystem.LogicalCoordinates,
+            mode=QGraphicsEffect.PixmapPadMode.NoPad,
+        )
+        if pixmap.isNull():
+            self.drawSource(painter)
+            return
+
+        center = source_rect.center()
+        painter.save()
+        painter.translate(center)
+        painter.scale(self._scale, self._scale)
+        painter.translate(-center)
+        painter.drawPixmap(source_rect.topLeft(), pixmap)
+        painter.restore()
+
+    def get_scale(self) -> float:
+        return self._scale
+
+    def set_scale(self, value: float) -> None:
+        value = max(1.0, min(1.04, value))
+        if self._scale == value:
+            return
+        self._scale = value
+        self.updateBoundingRect()
+
+    scale = Property(float, get_scale, set_scale)
+
+
 class GameCard(QFrame):
     clicked = Signal(object)
     double_clicked = Signal(object)
@@ -977,6 +1078,8 @@ class GameCard(QFrame):
     cover_height = COVER_SIZES["Medium"][1]
     show_titles = True
     show_ratings = False
+    animations_enabled = True
+    hover_scale_enabled = True
 
     @classmethod
     def set_cover_size(cls, size_name: str) -> None:
@@ -997,6 +1100,13 @@ class GameCard(QFrame):
     def __init__(self, game: Game) -> None:
         super().__init__()
         self.game = game
+        self._hover_progress = 0.0
+        self._is_hovered = False
+        self._scale_effect: CardScaleEffect | None = None
+        self._scale_animation: QPropertyAnimation | None = None
+        self.hover_animation = QPropertyAnimation(self, b"hoverProgress", self)
+        self.hover_animation.setDuration(180)
+        self.hover_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.setObjectName("gameCard")
         self.setFixedWidth(self.card_width())
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1022,6 +1132,100 @@ class GameCard(QFrame):
         layout.addWidget(self.cover)
         layout.addWidget(self.title_label)
         layout.addWidget(self.rating_label)
+
+    def enterEvent(self, event) -> None:
+        self._is_hovered = True
+        if self.animations_enabled:
+            self.animate_hover(1.0)
+        if self.hover_scale_enabled:
+            self.animate_card_scale(1.025)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._is_hovered = False
+        if self.animations_enabled:
+            self.animate_hover(0.0)
+            if self.hover_scale_enabled:
+                self.animate_card_scale(1.0)
+        else:
+            self.hoverProgress = 0.0
+            self.clear_card_scale()
+        super().leaveEvent(event)
+
+    def animate_card_scale(self, scale: float) -> None:
+        if not self.hover_scale_enabled:
+            self.clear_card_scale()
+            return
+
+        if self._scale_effect is None:
+            self._scale_effect = CardScaleEffect(self)
+            self.setGraphicsEffect(self._scale_effect)
+            self._scale_animation = QPropertyAnimation(
+                self._scale_effect, b"scale", self._scale_effect
+            )
+            self._scale_animation.setDuration(160)
+            self._scale_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._scale_animation.finished.connect(self.finish_card_scale_animation)
+
+        if not self.animations_enabled:
+            self._scale_effect.scale = scale
+            if scale <= 1.0:
+                self.clear_card_scale()
+            return
+
+        self._scale_animation.stop()
+        self._scale_animation.setStartValue(self._scale_effect.scale)
+        self._scale_animation.setEndValue(scale)
+        self._scale_animation.start()
+
+    def finish_card_scale_animation(self) -> None:
+        if not self._is_hovered or not self.hover_scale_enabled:
+            self.clear_card_scale()
+
+    def clear_card_scale(self) -> None:
+        if self._scale_animation is not None:
+            self._scale_animation.stop()
+            self._scale_animation = None
+        if self._scale_effect is not None:
+            self._scale_effect = None
+            self.setGraphicsEffect(None)
+
+    def animate_hover(self, progress: float) -> None:
+        if not self.isVisible():
+            return
+        if not self.animations_enabled:
+            self.hoverProgress = 0.0
+            return
+
+        self.hover_animation.stop()
+        self.hover_animation.setStartValue(self.hoverProgress)
+        self.hover_animation.setEndValue(progress)
+        self.hover_animation.start()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._hover_progress <= 0:
+            return
+
+        from styles import accent_tokens
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor(accent_tokens({"accent_color": HoverButton.accent_color})["main"])
+        color.setAlphaF(0.18 + (0.62 * self._hover_progress))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(color, 2))
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 8, 8)
+        painter.end()
+
+    def get_hover_progress(self) -> float:
+        return self._hover_progress
+
+    def set_hover_progress(self, value: float) -> None:
+        self._hover_progress = max(0.0, min(1.0, value))
+        self.update()
+
+    hoverProgress = Property(float, get_hover_progress, set_hover_progress)
 
     def build_cover(self, game: Game) -> QLabel:
         cover = QLabel(self.cover_placeholder_text(game))
@@ -1434,23 +1638,32 @@ class GameGridScrollArea(SmoothScrollArea):
 class GameList(QTableWidget):
     game_selected = Signal(object)
     game_double_clicked = Signal(object)
+    missing_executable_requested = Signal(object)
+    rating_clicked = Signal(object)
     game_context_requested = Signal(object, object)
 
     def __init__(self, games: list[Game]) -> None:
-        super().__init__(0, 7)
+        super().__init__(0, 6)
         self.games: list[Game] = []
         self.setObjectName("gameList")
-        self.setHorizontalHeaderLabels(["", "Favorite", "Title", "My Rating", "Category", "Last Played", "Executable"])
+        self.setHorizontalHeaderLabels(["", "Title", "My Rating", "Status", "Last Played", "Executable"])
+        self.horizontalHeaderItem(0).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.horizontalHeaderItem(3).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.horizontalHeaderItem(5).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.verticalHeader().setVisible(False)
+        self.verticalHeader().setDefaultSectionSize(30)
+        # Keep the table viewport width stable as filters change row counts.
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.horizontalHeader().setStretchLastSection(False)
         self.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.setIconSize(QSize(24, 24))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.itemSelectionChanged.connect(self.emit_selected_game)
+        self.itemSelectionChanged.connect(self.update_status_badge_selection)
         self.itemDoubleClicked.connect(self.emit_double_clicked_game)
         self.customContextMenuRequested.connect(self.emit_context_menu_game)
         self.set_games(games)
@@ -1458,14 +1671,14 @@ class GameList(QTableWidget):
     def configure_columns(self) -> None:
         header = self.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         self.setColumnWidth(0, 34)
-        self.setColumnWidth(6, 240)
+        self.setColumnWidth(3, 130)
+        self.setColumnWidth(5, 240)
 
     def set_games(self, games: list[Game]) -> None:
         self.blockSignals(True)
@@ -1474,7 +1687,8 @@ class GameList(QTableWidget):
 
         for row, game in enumerate(games):
             icon_item = QTableWidgetItem()
-            icon_item.setIcon(executable_icon(game.executable))
+            icon_item.setIcon(executable_icon(game.executable, game.icon_path))
+            icon_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
             title_item = QTableWidgetItem(game.title)
             title_font = QFont()
@@ -1482,31 +1696,59 @@ class GameList(QTableWidget):
             title_item.setFont(title_font)
             title_item.setToolTip(game.title)
 
-            favorite_item = QTableWidgetItem("Yes" if game.favorite else "")
-            favorite_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-
             rating_item = QTableWidgetItem(format_rating_value(game.rating))
             rating_item.setToolTip(rating_stars_text(game.rating))
+            rating_font = QFont(rating_item.font())
+            rating_font.setBold(True)
+            rating_item.setFont(rating_font)
+            rating_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            rating_item.setForeground(QColor(rating_color(game.rating)))
 
-            category_item = QTableWidgetItem(game.category)
-            category_item.setToolTip(game.category)
+            # The cell widget renders the status label; keep the backing item
+            # text empty so it is not drawn beside the badge.
+            status_item = QTableWidgetItem("")
+            status_item.setToolTip(game.status)
+            status_badge_container = status_badge_cell(game.status, self)
 
             last_played_text = format_short_date(game.last_played) or "Never"
             last_played_item = QTableWidgetItem(last_played_text)
+            last_played_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if last_played_text == "Never":
+                last_played_item.setForeground(QColor("#94a3b8"))
 
-            executable_item = QTableWidgetItem(game.executable)
-            executable_item.setToolTip(game.executable)
+            executable_path = (game.executable or "").strip()
+            if executable_path and Path(executable_path).exists():
+                executable_item = QTableWidgetItem(Path(executable_path).name)
+                executable_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                executable_item.setToolTip(executable_path)
+            else:
+                executable_item = QTableWidgetItem("Missing")
+                executable_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                executable_item.setForeground(QColor("#cbd5e1"))
+                executable_item.setBackground(QColor("#334155"))
+                executable_item.setToolTip(
+                    f"Executable path not found: {executable_path}"
+                    if executable_path
+                    else "Executable path is not set."
+                )
 
             self.setItem(row, 0, icon_item)
-            self.setItem(row, 1, favorite_item)
-            self.setItem(row, 2, title_item)
-            self.setItem(row, 3, rating_item)
-            self.setItem(row, 4, category_item)
-            self.setItem(row, 5, last_played_item)
-            self.setItem(row, 6, executable_item)
+            self.setItem(row, 1, title_item)
+            self.setItem(row, 2, rating_item)
+            self.setItem(row, 3, status_item)
+            self.setCellWidget(row, 3, status_badge_container)
+            self.setItem(row, 4, last_played_item)
+            self.setItem(row, 5, executable_item)
 
         self.configure_columns()
         self.blockSignals(False)
+
+    def update_status_badge_selection(self) -> None:
+        current_row = self.currentRow()
+        for row in range(self.rowCount()):
+            badge = self.cellWidget(row, 3)
+            if isinstance(badge, StatusBadgeLabel):
+                badge.set_selected(row == current_row)
 
     def select_game(self, game: Game) -> None:
         if game not in self.games:
@@ -1526,9 +1768,21 @@ class GameList(QTableWidget):
             self.game_selected.emit(self.games[row])
 
     def emit_double_clicked_game(self, item: QTableWidgetItem) -> None:
+        if item.column() == 2:
+            row = item.row()
+            if 0 <= row < len(self.games):
+                self.rating_clicked.emit(self.games[row])
+            return
+
         row = item.row()
         if 0 <= row < len(self.games):
-            self.game_double_clicked.emit(self.games[row])
+            game = self.games[row]
+            if item.column() == 5:
+                executable_path = (game.executable or "").strip()
+                if not executable_path or not Path(executable_path).exists():
+                    self.missing_executable_requested.emit(game)
+                    return
+            self.game_double_clicked.emit(game)
 
     def emit_context_menu_game(self, position) -> None:
         item = self.itemAt(position)

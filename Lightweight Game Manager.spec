@@ -36,6 +36,7 @@ exe = EXE(
     upx=True,
     console=False,
     disable_windowed_traceback=False,
+    icon="assets/logo/LGM.ico",
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,

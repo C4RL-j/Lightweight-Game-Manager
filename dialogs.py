@@ -1,13 +1,15 @@
 import json
+import re
 import webbrowser
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import quote_plus, urlencode
 from urllib.request import Request, urlopen
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QObject, QDate, QRunnable, QThreadPool, Qt, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -16,16 +18,18 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDateEdit,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
     QMessageBox,
     QHeaderView,
+    QInputDialog,
+    QProgressBar,
     QScrollArea,
     QSlider,
     QSpinBox,
@@ -38,19 +42,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from models import DEFAULT_GAME_STATUS, GAME_STATUS_OPTIONS, Game
+from models import (
+    DEFAULT_GAME_STATUS,
+    GAME_STATUS_COLORS,
+    GAME_STATUS_EMOJI,
+    GAME_STATUS_OPTIONS,
+    Game,
+)
 from styles import accent_tokens, theme_tokens
-from utils import format_duration, format_last_played, rating_stars_text
-from widgets import DonutChart, HoverButton, LineChart, PlaytimeBarChart, WeeklyActivityHeatmap, executable_icon
-
-
-STATUS_COLORS = {
-    "Backlog": "#f97316",
-    "Playing": "#2377b9",
-    "Completed": "#22c55e",
-    "On Hold": "#a855f7",
-    "Dropped": "#ef4444",
-}
+from utils import format_duration, format_last_played, populate_rating_combo, rating_stars_text
+from widgets import (
+    DonutChart,
+    HoverButton,
+    LineChart,
+    PlaytimeBarChart,
+    StatusBadgeLabel,
+    WeeklyActivityHeatmap,
+    executable_icon,
+    status_badge_cell,
+)
 
 
 def square_question_icon(size: int = 22) -> QIcon:
@@ -74,8 +84,8 @@ def square_question_icon(size: int = 22) -> QIcon:
     return QIcon(pixmap)
 
 
-def game_icon_or_question(executable: str, size: int = 22) -> QIcon:
-    icon = executable_icon(executable)
+def game_icon_or_question(executable: str, size: int = 22, cached_icon_path: str = "") -> QIcon:
+    icon = executable_icon(executable, cached_icon_path)
     return icon if not icon.isNull() else square_question_icon(size)
 
 
@@ -85,7 +95,7 @@ def status_color_icon(status: str, size: int = 12) -> QIcon:
 
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setBrush(QColor(STATUS_COLORS.get(status, "#64748b")))
+    painter.setBrush(QColor(GAME_STATUS_COLORS.get(status, "#64748b")))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.drawEllipse(1, 1, size - 2, size - 2)
     painter.end()
@@ -119,9 +129,15 @@ def format_session_datetime(value: str, date_format: str) -> str:
     return session_time.strftime(date_format)
 
 
-def fetch_json(url: str) -> dict:
-    request = Request(url, headers={"User-Agent": "LightweightGameManager/0.1"})
-    with urlopen(request, timeout=12) as response:
+def fetch_json(url: str) -> object:
+    request = Request(
+        url,
+        headers={
+            "User-Agent": "LightweightGameManager/0.1 (game metadata lookup)",
+            "Accept": "application/json",
+        },
+    )
+    with urlopen(request, timeout=8) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -202,6 +218,230 @@ def fetch_game_info_from_wikidata(title: str) -> dict[str, str]:
         "description": description,
         "source": "Wikidata",
     }
+
+
+def metadata_title_score(query: str, candidate: str) -> float:
+    normalize = lambda value: re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+    query_text = normalize(query)
+    candidate_text = normalize(candidate)
+    if not query_text or not candidate_text:
+        return 0.0
+    ratio = SequenceMatcher(None, query_text, candidate_text).ratio()
+    if query_text in candidate_text or candidate_text in query_text:
+        ratio = max(ratio, 0.82)
+    query_words = set(query_text.split())
+    candidate_words = set(candidate_text.split())
+    overlap = len(query_words & candidate_words) / max(1, len(query_words))
+    return max(ratio, overlap * 0.8)
+
+
+def normalize_release_date(value: str) -> str:
+    value = re.sub(r"<[^>]+>", " ", value or "")
+    value = re.sub(r"\[\[(?:[^]|]+\|)?([^\]]+)\]\]", r"\1", value)
+    value = value.strip()
+    iso_date = re.search(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", value)
+    if iso_date:
+        try:
+            return datetime(*(int(part) for part in iso_date.groups())).strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
+    for date_format in ("%d %b, %Y", "%b %d, %Y", "%B %d, %Y", "%d %B %Y", "%b %Y"):
+        try:
+            return datetime.strptime(value, date_format).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return ""
+
+
+def search_steam_metadata(title: str) -> list[dict]:
+    search_url = "https://store.steampowered.com/api/storesearch/?" + urlencode(
+        {"term": title, "l": "english", "cc": "US"}
+    )
+    data = fetch_json(search_url)
+    items = data.get("items", []) if isinstance(data, dict) else []
+    matches = [
+        item for item in items
+        if item.get("id") and item.get("name")
+        and item.get("type", "game") == "game"
+        and metadata_title_score(title, item["name"]) >= 0.42
+    ]
+    matches.sort(key=lambda item: metadata_title_score(title, item["name"]), reverse=True)
+    candidates = []
+    # Keep the serial detail requests short so Auto mode can fall back quickly.
+    for item in matches[:3]:
+        app_url = "https://store.steampowered.com/api/appdetails?" + urlencode(
+            {"appids": item["id"], "l": "english"}
+        )
+        app_result = fetch_json(app_url)
+        app_result = app_result.get(str(item["id"]), {}) if isinstance(app_result, dict) else {}
+        details = app_result.get("data", {}) if app_result.get("success") else {}
+        release = details.get("release_date", {}).get("date", "")
+        candidates.append(
+            {
+                "title": item["name"],
+                "score": metadata_title_score(title, item["name"]),
+                "info": {
+                    "developer": ", ".join(details.get("developers", []) or []),
+                    "publisher": ", ".join(details.get("publishers", []) or []),
+                    "release_date": normalize_release_date(release),
+                    "description": details.get("short_description", ""),
+                    "source": "Steam",
+                },
+            }
+        )
+    return candidates
+
+
+def pcgamingwiki_field(wikitext: str, names: tuple[str, ...]) -> str:
+    name_pattern = "|".join(re.escape(name) for name in names)
+    match = re.search(
+        rf"^\s*\|\s*(?:{name_pattern})\s*=\s*(.*?)(?=^\s*\||^\s*\}}\}})",
+        wikitext,
+        re.IGNORECASE | re.MULTILINE | re.DOTALL,
+    )
+    if not match:
+        return ""
+    value = match.group(1)
+    value = re.sub(r"<!--.*?-->|<ref\b[^>]*>.*?</ref>", " ", value, flags=re.I | re.S)
+    value = re.sub(r"\[\[(?:[^]|]+\|)?([^\]]+)\]\]", r"\1", value)
+    value = re.sub(r"\[https?://[^ ]+\s+([^\]]+)\]", r"\1", value)
+    value = re.sub(r"<[^>]+>|'''|''|\{\{[^{}]*\}\}", " ", value)
+    return " ".join(value.replace("*", " ").replace("<br>", " ").split()).strip()
+
+
+def search_pcgamingwiki_metadata(title: str) -> list[dict]:
+    search_url = "https://www.pcgamingwiki.com/w/api.php?" + urlencode(
+        {
+            "action": "opensearch",
+            "search": title,
+            "redirects": "resolve",
+            "format": "json",
+        }
+    )
+    search_data = fetch_json(search_url)
+    page_titles = search_data[1] if isinstance(search_data, list) and len(search_data) > 1 else []
+    matches = [
+        (page_title, metadata_title_score(title, page_title))
+        for page_title in page_titles
+        if metadata_title_score(title, page_title) >= 0.42
+    ]
+    matches.sort(key=lambda result: result[1], reverse=True)
+    candidates = []
+    for page_title, score in matches[:3]:
+        parse_url = "https://www.pcgamingwiki.com/w/api.php?" + urlencode(
+            {"action": "parse", "page": page_title, "redirects": 1, "prop": "wikitext", "format": "json"}
+        )
+        parsed = fetch_json(parse_url)
+        wikitext = parsed.get("parse", {}).get("wikitext", {}).get("*", "") if isinstance(parsed, dict) else ""
+        if not wikitext:
+            continue
+        candidates.append(
+            {
+                "title": page_title,
+                "score": score,
+                "info": {
+                    "developer": pcgamingwiki_field(wikitext, ("developer", "developers")),
+                    "publisher": pcgamingwiki_field(wikitext, ("publisher", "publishers")),
+                    "release_date": normalize_release_date(
+                        pcgamingwiki_field(wikitext, ("released", "release date", "release_date"))
+                    ),
+                    "description": "",
+                    "source": "PCGamingWiki",
+                },
+            }
+        )
+    return candidates
+
+
+def fetch_metadata_candidates(title: str, source: str) -> list[dict]:
+    providers = {
+        "Steam": search_steam_metadata,
+        "PCGamingWiki": search_pcgamingwiki_metadata,
+    }
+    if source == "Wikidata":
+        info = fetch_game_info_from_wikidata(title)
+        return [{"title": title, "score": 1.0, "info": info}] if info else []
+    if source in providers:
+        return providers[source](title)
+
+    try:
+        candidates = search_steam_metadata(title)
+    except (OSError, URLError, TimeoutError, json.JSONDecodeError):
+        candidates = []
+    source_name = "Steam"
+    if candidates:
+        pcgw_candidates = []
+        if any(not candidate["info"].get(key) for key in ("developer", "publisher", "release_date") for candidate in candidates):
+            try:
+                pcgw_candidates = search_pcgamingwiki_metadata(title)
+            except (OSError, URLError, TimeoutError, json.JSONDecodeError):
+                pass
+        wikidata_info: dict[str, str] = {}
+        if any(
+            not candidate["info"].get(key)
+            for candidate in candidates
+            for key in ("developer", "publisher", "release_date", "description")
+        ):
+            try:
+                wikidata_info = fetch_game_info_from_wikidata(title)
+            except (OSError, URLError, TimeoutError, json.JSONDecodeError):
+                pass
+        for candidate in candidates:
+            info = candidate["info"]
+            pcgw = max(
+                pcgw_candidates,
+                key=lambda result: metadata_title_score(candidate["title"], result["title"]),
+                default=None,
+            )
+            if pcgw and metadata_title_score(candidate["title"], pcgw["title"]) >= 0.62:
+                for key in ("developer", "publisher", "release_date"):
+                    if not info.get(key):
+                        info[key] = pcgw["info"].get(key, "")
+            same_game = metadata_title_score(title, candidate["title"]) >= 0.62
+            for key in ("developer", "publisher", "release_date", "description"):
+                if same_game and not info.get(key):
+                    info[key] = wikidata_info.get(key, "")
+            info["source"] = source_name
+        return candidates
+
+    try:
+        candidates = search_pcgamingwiki_metadata(title)
+    except (OSError, URLError, TimeoutError, json.JSONDecodeError):
+        candidates = []
+    if candidates:
+        try:
+            wikidata_info = fetch_game_info_from_wikidata(title)
+        except (OSError, URLError, TimeoutError, json.JSONDecodeError):
+            wikidata_info = {}
+        for candidate in candidates:
+            info = candidate["info"]
+            same_game = metadata_title_score(title, candidate["title"]) >= 0.62
+            for key in ("developer", "publisher", "release_date", "description"):
+                if same_game and not info.get(key):
+                    info[key] = wikidata_info.get(key, "")
+        return candidates
+
+    info = fetch_game_info_from_wikidata(title)
+    return [{"title": title, "score": 1.0, "info": info}] if info else []
+
+
+class MetadataFetchSignals(QObject):
+    completed = Signal(object)
+
+
+class MetadataFetchTask(QRunnable):
+    def __init__(self, title: str, source: str) -> None:
+        super().__init__()
+        self.title = title
+        self.source = source
+        self.signals = MetadataFetchSignals()
+
+    def run(self) -> None:
+        try:
+            candidates = fetch_metadata_candidates(self.title, self.source)
+            self.signals.completed.emit({"title": self.title, "candidates": candidates})
+        except (OSError, URLError, TimeoutError, json.JSONDecodeError, ValueError) as error:
+            self.signals.completed.emit({"title": self.title, "candidates": [], "error": str(error)})
 
 
 def fallback_game_icon(size: int = 24) -> QIcon:
@@ -314,7 +554,7 @@ class StatusGamesDialog(QDialog):
 
         for row, (game, is_archived) in enumerate(game_rows):
             title_item = QTableWidgetItem(game.title)
-            title_item.setIcon(game_icon_or_question(game.executable))
+            title_item.setIcon(game_icon_or_question(game.executable, cached_icon_path=game.icon_path))
             library_item = QTableWidgetItem("Archived" if is_archived else "Active")
             playtime_item = QTableWidgetItem(format_duration(game.total_play_seconds))
             playtime_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -366,10 +606,11 @@ class StatusGamesDialog(QDialog):
         status_menu = menu.addMenu("Change Status")
         status_menu.setEnabled(is_archived and self.status_change_callback is not None)
         status_actions = {
-            status: status_menu.addAction(status)
+            status: status_menu.addAction(f"{GAME_STATUS_EMOJI.get(status, '•')}  {status}")
             for status in GAME_STATUS_OPTIONS
         }
         for status, action in status_actions.items():
+            action.setIcon(status_color_icon(status))
             action.setCheckable(True)
             action.setChecked(game.status == status)
 
@@ -427,8 +668,9 @@ class CompletionStatusSummaryDialog(QDialog):
             status = game.status if game.status in GAME_STATUS_OPTIONS else DEFAULT_GAME_STATUS
             status_item = QTableWidgetItem(status)
             status_item.setIcon(status_color_icon(status))
+            status_item.setToolTip(status)
             title_item = QTableWidgetItem(game.title)
-            title_item.setIcon(game_icon_or_question(game.executable))
+            title_item.setIcon(game_icon_or_question(game.executable, cached_icon_path=game.icon_path))
             library_item = QTableWidgetItem("Archived" if is_archived else "Active")
             playtime_item = QTableWidgetItem(format_duration(game.total_play_seconds))
             playtime_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -436,6 +678,7 @@ class CompletionStatusSummaryDialog(QDialog):
             launches_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
             table.setItem(row, 0, status_item)
+            table.setCellWidget(row, 0, status_badge_cell(status, table))
             table.setItem(row, 1, title_item)
             table.setItem(row, 2, library_item)
             table.setItem(row, 3, QTableWidgetItem(game.category or "Uncategorized"))
@@ -523,7 +766,7 @@ class CategoryGamesDialog(QDialog):
 
         for row, (game, is_archived) in enumerate(game_rows):
             title_item = QTableWidgetItem(game.title)
-            title_item.setIcon(game_icon_or_question(game.executable))
+            title_item.setIcon(game_icon_or_question(game.executable, cached_icon_path=game.icon_path))
             status = game.status or DEFAULT_GAME_STATUS
             status_item = QTableWidgetItem(status)
             status_item.setIcon(status_color_icon(status))
@@ -686,7 +929,9 @@ class SingleGamePlaytimeDialog(QDialog):
         stars = QLabel(rating_stars_text(self.game.rating))
         stars.setObjectName("detailStars")
         stars.setProperty("rated", bool(self.game.rating))
-        meta = QLabel(f"{self.game.category or 'Uncategorized'}  |  {self.game.status}")
+        status = self.game.status if self.game.status in GAME_STATUS_OPTIONS else DEFAULT_GAME_STATUS
+        status_badge = StatusBadgeLabel(status)
+        meta = QLabel(f"{self.game.category or 'Uncategorized'}  |  {'Favorite' if self.game.favorite else 'Not Favorite'}")
         meta.setObjectName("settingsNote")
 
         play_button = HoverButton("Launch")
@@ -1016,7 +1261,7 @@ class SessionDetailsDialog(QDialog):
         self.setMinimumWidth(520)
 
         icon_label = QLabel()
-        icon = executable_icon(game.executable)
+        icon = executable_icon(game.executable, game.icon_path)
         if not icon.isNull():
             icon_label.setPixmap(icon.pixmap(28, 28))
         icon_label.setFixedSize(32, 32)
@@ -1177,7 +1422,8 @@ class GameDetailsDialog(QDialog):
         stars.setProperty("rated", bool(game.rating))
 
         status = game.status if game.status in GAME_STATUS_OPTIONS else DEFAULT_GAME_STATUS
-        subtitle = QLabel(f"{game.category or 'Uncategorized'}  |  {status}  |  {'Favorite' if game.favorite else 'Not Favorite'}")
+        status_badge = StatusBadgeLabel(status)
+        subtitle = QLabel(f"{game.category or 'Uncategorized'}  |  {'Favorite' if game.favorite else 'Not Favorite'}")
         subtitle.setObjectName("settingsNote")
         subtitle.setWordWrap(True)
 
@@ -1190,6 +1436,7 @@ class GameDetailsDialog(QDialog):
         header_text.setSpacing(8)
         header_text.addWidget(title)
         header_text.addWidget(stars)
+        header_text.addWidget(status_badge, 0, Qt.AlignmentFlag.AlignLeft)
         header_text.addWidget(subtitle)
         header_text.addWidget(header_description)
         header_text.addStretch()
@@ -1349,6 +1596,8 @@ class GameDetailsDialog(QDialog):
 
 
 class GameDialog(QDialog):
+    _active_metadata_tasks: set[MetadataFetchTask] = set()
+
     def __init__(
         self,
         parent: QWidget | None = None,
@@ -1359,7 +1608,8 @@ class GameDialog(QDialog):
         self.original_game = game
         self.setWindowTitle("Edit Game" if game else "Add Game")
         self.setModal(True)
-        self.setMinimumWidth(520)
+        self.setMinimumSize(620, 520)
+        self.resize(720, 700)
 
         self.title_input = QLineEdit()
         self.title_input.setPlaceholderText("Game title")
@@ -1399,14 +1649,17 @@ class GameDialog(QDialog):
         self.description_input = QTextEdit()
         self.description_input.setPlaceholderText("Short game description, story summary, install context, or personal overview...")
         self.description_input.setFixedHeight(92)
-        self.rating_input = QDoubleSpinBox()
-        self.rating_input.setRange(0.0, 5.0)
-        self.rating_input.setSingleStep(0.5)
-        self.rating_input.setDecimals(1)
-        self.rating_input.setSpecialValueText("Not rated")
-        self.rating_input.setSuffix(" / 5")
+        self.rating_input = QComboBox()
+        populate_rating_combo(self.rating_input)
 
         self.run_as_admin_checkbox = QCheckBox("Run as administrator")
+        self.track_restarts_checkbox = QCheckBox("Track game restart/reopen")
+        self.restart_grace_input = QSpinBox()
+        self.restart_grace_input.setRange(3, 60)
+        self.restart_grace_input.setSuffix("")
+        self.restart_grace_input.setValue(10)
+        self.restart_grace_input.setEnabled(False)
+        self.track_restarts_checkbox.toggled.connect(self.restart_grace_input.setEnabled)
 
         if game is not None:
             self.title_input.setText(game.title)
@@ -1421,16 +1674,22 @@ class GameDialog(QDialog):
             self.save_folder_input.setText(game.save_folder)
             self.launch_args_input.setText(game.launch_args)
             self.description_input.setPlainText(game.description)
-            self.rating_input.setValue(float(game.rating or 0))
+            populate_rating_combo(self.rating_input, game.rating)
             self.run_as_admin_checkbox.setChecked(game.run_as_admin)
+            self.track_restarts_checkbox.setChecked(game.track_restarts)
+            self.restart_grace_input.setValue(int(game.restart_grace_seconds or 10))
+            self.restart_grace_input.setEnabled(game.track_restarts)
 
         browse_button = HoverButton("Browse")
         browse_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
         browse_button.clicked.connect(self.browse_executable)
 
-        exe_row = QHBoxLayout()
-        exe_row.addWidget(self.exe_input, 1)
-        exe_row.addWidget(browse_button)
+        exe_row = QWidget()
+        exe_layout = QHBoxLayout(exe_row)
+        exe_layout.setContentsMargins(0, 0, 0, 0)
+        exe_layout.setSpacing(8)
+        exe_layout.addWidget(self.exe_input, 1)
+        exe_layout.addWidget(browse_button)
 
         cover_button = HoverButton("Browse")
         cover_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon))
@@ -1439,35 +1698,123 @@ class GameDialog(QDialog):
         search_cover_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView))
         search_cover_button.clicked.connect(self.search_cover_web)
 
-        cover_row = QHBoxLayout()
-        cover_row.addWidget(self.cover_input, 1)
-        cover_row.addWidget(cover_button)
-        cover_row.addWidget(search_cover_button)
+        cover_row = QWidget()
+        cover_layout = QHBoxLayout(cover_row)
+        cover_layout.setContentsMargins(0, 0, 0, 0)
+        cover_layout.setSpacing(8)
+        cover_layout.addWidget(self.cover_input, 1)
+        cover_layout.addWidget(cover_button)
+        cover_layout.addWidget(search_cover_button)
 
         save_folder_button = HoverButton("Browse")
         save_folder_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
         save_folder_button.clicked.connect(self.browse_save_folder)
 
-        save_folder_row = QHBoxLayout()
-        save_folder_row.addWidget(self.save_folder_input, 1)
-        save_folder_row.addWidget(save_folder_button)
+        save_folder_row = QWidget()
+        save_folder_layout = QHBoxLayout(save_folder_row)
+        save_folder_layout.setContentsMargins(0, 0, 0, 0)
+        save_folder_layout.setSpacing(8)
+        save_folder_layout.addWidget(self.save_folder_input, 1)
+        save_folder_layout.addWidget(save_folder_button)
 
         fetch_info_button = HoverButton("Fetch Info")
         fetch_info_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
         fetch_info_button.clicked.connect(self.fetch_game_info)
+        self.fetch_info_button = fetch_info_button
+        self.info_source_combo = QComboBox()
+        for source_label, source_value in (
+            ("Auto (Best Match)", "Auto"),
+            ("Steam", "Steam"),
+            ("PCGamingWiki", "PCGamingWiki"),
+            ("Wikidata", "Wikidata"),
+        ):
+            self.info_source_combo.addItem(source_label, source_value)
+        self.info_loading_bar = QProgressBar()
+        self.info_loading_bar.setRange(0, 0)
+        self.info_loading_bar.setTextVisible(False)
+        self.info_loading_bar.setFixedHeight(6)
+        self.info_loading_bar.hide()
+        self.info_loading_label = QLabel()
+        self.info_loading_label.setObjectName("settingsNote")
+        self.info_loading_label.hide()
+        self._metadata_task: MetadataFetchTask | None = None
+        self._metadata_busy = False
 
-        game_tab = QWidget()
-        game_form = QFormLayout(game_tab)
-        game_form.setContentsMargins(12, 12, 12, 12)
-        game_form.setSpacing(10)
-        game_form.addRow("Title", self.title_input)
-        game_form.addRow("Category", self.category_input)
-        game_form.addRow("Status", self.status_input)
-        game_form.addRow("Executable", exe_row)
-        game_form.addRow("Cover", cover_row)
-        game_form.addRow("Save folder", save_folder_row)
-        game_form.addRow("Launch arguments", self.launch_args_input)
-        game_form.addRow("Admin launch", self.run_as_admin_checkbox)
+        def field(label_text: str, control: QWidget) -> QWidget:
+            container = QWidget()
+            field_layout = QVBoxLayout(container)
+            field_layout.setContentsMargins(0, 0, 0, 0)
+            field_layout.setSpacing(5)
+            label = QLabel(label_text)
+            label.setObjectName("gameDialogFieldLabel")
+            field_layout.addWidget(label)
+            field_layout.addWidget(control)
+            return container
+
+        def section(title_text: str) -> tuple[QFrame, QGridLayout]:
+            frame = QFrame()
+            frame.setObjectName("gameDialogSection")
+            section_layout = QVBoxLayout(frame)
+            section_layout.setContentsMargins(16, 14, 16, 14)
+            section_layout.setSpacing(10)
+            title_label = QLabel(title_text)
+            title_label.setObjectName("gameDialogSectionTitle")
+            section_layout.addWidget(title_label)
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(14)
+            grid.setVerticalSpacing(10)
+            section_layout.addLayout(grid)
+            return frame, grid
+
+        game_content = QWidget()
+        game_content.setObjectName("gameEditContent")
+        game_layout = QVBoxLayout(game_content)
+        game_layout.setContentsMargins(12, 12, 12, 12)
+        game_layout.setSpacing(12)
+
+        game_section, game_grid = section("GAME & EXECUTABLE")
+        game_grid.addWidget(field("Title", self.title_input), 0, 0, 1, 2)
+        game_grid.addWidget(field("Executable", exe_row), 1, 0, 1, 2)
+        game_grid.addWidget(field("Category", self.category_input), 2, 0)
+        game_grid.addWidget(field("Status", self.status_input), 2, 1)
+        game_grid.setColumnStretch(0, 1)
+        game_grid.setColumnStretch(1, 1)
+        game_layout.addWidget(game_section)
+
+        media_section, media_grid = section("MEDIA & SAVES")
+        media_grid.addWidget(field("Cover image", cover_row), 0, 0)
+        media_grid.addWidget(field("Save folder", save_folder_row), 1, 0)
+        media_grid.addWidget(field("Launch arguments", self.launch_args_input), 2, 0)
+        media_grid.setColumnStretch(0, 1)
+        game_layout.addWidget(media_section)
+
+        tracking_section, tracking_grid = section("LAUNCH & TRACKING")
+        tracking_grid.addWidget(self.run_as_admin_checkbox, 0, 0, 1, 2)
+        tracking_grid.addWidget(self.track_restarts_checkbox, 1, 0, 1, 2)
+        grace_row = QWidget()
+        grace_layout = QHBoxLayout(grace_row)
+        grace_layout.setContentsMargins(0, 0, 0, 0)
+        grace_layout.setSpacing(8)
+        grace_label = QLabel("Restart grace")
+        grace_label.setObjectName("gameDialogFieldLabel")
+        grace_explanation = QLabel("seconds (grace period before tracking resumes)")
+        grace_explanation.setObjectName("settingsNote")
+        grace_layout.addWidget(grace_label)
+        grace_layout.addWidget(self.restart_grace_input)
+        grace_layout.addWidget(grace_explanation)
+        grace_layout.addStretch()
+        tracking_grid.addWidget(grace_row, 2, 0, 1, 2)
+        game_layout.addWidget(tracking_section)
+        game_layout.addStretch(1)
+
+        game_tab = QScrollArea()
+        game_tab.setObjectName("gameEditScroll")
+        game_tab.setWidgetResizable(True)
+        game_tab.setFrameShape(QFrame.Shape.NoFrame)
+        game_tab.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        game_tab.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        game_tab.setWidget(game_content)
 
         info_tab = QWidget()
         info_layout = QVBoxLayout(info_tab)
@@ -1479,6 +1826,7 @@ class GameDialog(QDialog):
         fetch_row = QHBoxLayout()
         fetch_row.setContentsMargins(0, 0, 0, 0)
         fetch_row.addWidget(info_note, 1)
+        fetch_row.addWidget(self.info_source_combo)
         fetch_row.addWidget(fetch_info_button)
         info_form = QFormLayout()
         info_form.setSpacing(10)
@@ -1489,6 +1837,8 @@ class GameDialog(QDialog):
         info_form.addRow("My Rating", self.rating_input)
         info_form.addRow("Description", self.description_input)
         info_layout.addLayout(fetch_row)
+        info_layout.addWidget(self.info_loading_label)
+        info_layout.addWidget(self.info_loading_bar)
         info_layout.addLayout(info_form)
 
         tabs = QTabWidget()
@@ -1500,6 +1850,7 @@ class GameDialog(QDialog):
         )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
+        self.dialog_buttons = buttons
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -1528,11 +1879,15 @@ class GameDialog(QDialog):
             executable=self.exe_input.text().strip(),
             game_id=self.original_game.game_id if self.original_game else "",
             cover=self.cover_input.text().strip(),
+            icon_path=self.original_game.icon_path if self.original_game else "",
+            icon_source=self.original_game.icon_source if self.original_game else "",
             save_folder=self.save_folder_input.text().strip(),
             last_played=self.original_game.last_played if self.original_game else "",
             favorite=self.original_game.favorite if self.original_game else False,
             launch_args=self.launch_args_input.text().strip(),
             run_as_admin=self.run_as_admin_checkbox.isChecked(),
+            track_restarts=self.track_restarts_checkbox.isChecked(),
+            restart_grace_seconds=int(self.restart_grace_input.value()),
             total_play_seconds=self.original_game.total_play_seconds if self.original_game else 0,
             launch_count=self.original_game.launch_count if self.original_game else 0,
             play_sessions=self.original_game.play_sessions if self.original_game else [],
@@ -1541,7 +1896,7 @@ class GameDialog(QDialog):
             release_date=self.release_date_input.text().strip(),
             source=self.source_input.text().strip() or "Local",
             description=self.description_input.toPlainText().strip(),
-            rating=float(self.rating_input.value()),
+            rating=float(self.rating_input.currentData() or 0),
             notes=self.original_game.notes if self.original_game else "",
             status=self.status_input.currentText() or DEFAULT_GAME_STATUS,
         )
@@ -1580,14 +1935,70 @@ class GameDialog(QDialog):
             QMessageBox.information(self, "Fetch Info", "Enter a game title first.")
             return
 
-        try:
-            info = fetch_game_info_from_wikidata(title)
-        except (OSError, URLError, TimeoutError, json.JSONDecodeError) as error:
-            QMessageBox.warning(self, "Fetch Info", f"Could not fetch game info:\n{error}")
+        source = self.info_source_combo.currentData() or "Auto"
+        task = MetadataFetchTask(title, source)
+        task.signals.completed.connect(self.finish_game_info_fetch)
+        task.signals.completed.connect(
+            lambda _result, running_task=task: GameDialog._active_metadata_tasks.discard(running_task)
+        )
+        GameDialog._active_metadata_tasks.add(task)
+        self._metadata_task = task
+        self._metadata_busy = True
+        self.fetch_info_button.setEnabled(False)
+        self.info_source_combo.setEnabled(False)
+        self.title_input.setEnabled(False)
+        self.dialog_buttons.setEnabled(False)
+        self.info_loading_label.setText(f"Searching {source} metadata…")
+        self.info_loading_label.show()
+        self.info_loading_bar.show()
+        QThreadPool.globalInstance().start(task)
+
+    def finish_game_info_fetch(self, result: dict) -> None:
+        self._metadata_busy = False
+        self._metadata_task = None
+        self.fetch_info_button.setEnabled(True)
+        self.info_source_combo.setEnabled(True)
+        self.title_input.setEnabled(True)
+        self.dialog_buttons.setEnabled(True)
+        self.info_loading_bar.hide()
+        self.info_loading_label.hide()
+
+        candidates = result.get("candidates", [])
+        if not candidates:
+            error = result.get("error", "")
+            if error:
+                QMessageBox.warning(self, "Fetch Info", f"Could not fetch game info:\n{error}")
+            else:
+                QMessageBox.information(self, "Fetch Info", "No matching game metadata was found.")
             return
 
-        if not info:
-            QMessageBox.information(self, "Fetch Info", "No matching game info found.")
+        candidates.sort(key=lambda candidate: candidate.get("score", 0), reverse=True)
+        selected_candidate = candidates[0]
+        if (
+            len(candidates) > 1
+            and candidates[1].get("score", 0) >= 0.5
+            and candidates[0].get("score", 0) - candidates[1].get("score", 0) <= 0.18
+        ):
+            candidate_labels = [
+                f"{candidate['title']}  —  {candidate['info'].get('source', '')}"
+                + (f" ({candidate['info'].get('developer')})" if candidate["info"].get("developer") else "")
+                for candidate in candidates
+            ]
+            chosen, accepted = QInputDialog.getItem(
+                self,
+                "Choose Game Match",
+                "Several close title matches were found:",
+                candidate_labels,
+                0,
+                False,
+            )
+            if not accepted:
+                return
+            selected_candidate = candidates[candidate_labels.index(chosen)]
+
+        info = selected_candidate.get("info", {})
+        if not any(info.get(key) for key in ("developer", "publisher", "release_date", "description")):
+            QMessageBox.information(self, "Fetch Info", "The selected match did not provide metadata fields.")
             return
 
         preview_lines = [
@@ -1676,6 +2087,10 @@ class SettingsDialog(QDialog):
         self.show_cover_border_checkbox.setChecked(settings.get("show_cover_border", True))
         self.smooth_scrolling_checkbox = QCheckBox("Smooth scrolling")
         self.smooth_scrolling_checkbox.setChecked(settings.get("smooth_scrolling", False))
+        self.show_animations_checkbox = QCheckBox("Animate card and button hover effects")
+        self.show_animations_checkbox.setChecked(settings.get("show_animations", True))
+        self.card_hover_scale_checkbox = QCheckBox("Enlarge game cards on hover")
+        self.card_hover_scale_checkbox.setChecked(settings.get("show_card_hover_scale", True))
         self.category_sort_combo = QComboBox()
         self.category_sort_combo.addItems(["Alphabetical A-Z", "Alphabetical Z-A", "Most Games"])
         self.category_sort_combo.setCurrentText(settings.get("category_sort_mode", "Alphabetical A-Z"))
@@ -1759,6 +2174,8 @@ class SettingsDialog(QDialog):
         form.addRow("Cover border", self.show_cover_border_checkbox)
         form.addRow("Playtime rating", self.show_playtime_rating_checkbox)
         form.addRow("Scrolling", self.smooth_scrolling_checkbox)
+        form.addRow("Animations", self.show_animations_checkbox)
+        form.addRow("Card hover size", self.card_hover_scale_checkbox)
         note = QLabel("Appearance values are saved and applied when you press Save.")
         note.setWordWrap(True)
         note.setObjectName("settingsNote")
@@ -1777,7 +2194,7 @@ class SettingsDialog(QDialog):
 
         title = QLabel("Lightweight Game Manager")
         title.setObjectName("settingsAboutTitle")
-        version = QLabel("Version 1.4.0")
+        version = QLabel("Version 1.4.1")
         description = QLabel(
             "A local-first desktop game library manager for organizing games, "
             "launching titles, tracking playtime, viewing statistics, and keeping "
@@ -1817,5 +2234,7 @@ class SettingsDialog(QDialog):
             "show_cover_border": self.show_cover_border_checkbox.isChecked(),
             "card_border_thickness": 0,
             "smooth_scrolling": self.smooth_scrolling_checkbox.isChecked(),
+            "show_animations": self.show_animations_checkbox.isChecked(),
+            "show_card_hover_scale": self.card_hover_scale_checkbox.isChecked(),
             "category_sort_mode": self.category_sort_combo.currentText(),
         }

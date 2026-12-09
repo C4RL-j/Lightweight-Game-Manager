@@ -144,6 +144,29 @@ QDialog QScrollArea QWidget {{
     background: {theme["panel_bg"]};
 }}
 
+#gameEditScroll,
+#gameEditContent {{
+    background: transparent;
+    border: none;
+}}
+
+#gameDialogSection {{
+    background: {theme["control_bg"]};
+    border: 1px solid {theme["border"]};
+    border-radius: 10px;
+}}
+
+#gameDialogSectionTitle {{
+    color: {theme["text_muted"]};
+    font-size: 12px;
+    font-weight: 700;
+}}
+
+#gameDialogFieldLabel {{
+    color: {theme["text_meta"]};
+    font-size: 13px;
+}}
+
 QDialog QWidget {{
     color: {theme["text"]};
 }}
@@ -495,8 +518,8 @@ QPushButton:disabled {{
 }}
 
 #gameList::item {{
-    min-height: 34px;
-    padding: 6px;
+    min-height: 30px;
+    padding: 0px;
 }}
 
 #gameList::item:selected {{
@@ -586,6 +609,11 @@ QScrollBar:horizontal {{
 #detailsMeta {{
     color: {theme["text_meta"]};
     font-size: 12px;
+}}
+
+#detailsRating {{
+    font-size: 12px;
+    font-weight: 800;
 }}
 
 #detailsPath {{

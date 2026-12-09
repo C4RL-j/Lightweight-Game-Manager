@@ -16,6 +16,7 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 BACKUP_HISTORY_FILE = DATA_DIR / "backup_history.json"
 TRACKING_CHECKPOINT_FILE = DATA_DIR / "tracking_checkpoint.json"
 COVERS_DIR = DATA_DIR / "covers"
+ICONS_DIR = DATA_DIR / "icons"
 BACKUPS_DIR = DATA_DIR / "backups"
 BACKUP_FILES = {
     "archived_games.json": ARCHIVE_FILE,
@@ -35,6 +36,7 @@ DEFAULT_SETTINGS = {
     "show_cover_border": True,
     "card_border_thickness": 0,
     "show_animations": True,
+    "show_card_hover_scale": True,
     "smooth_scrolling": False,
     "window_mode": "Windowed",
     "category_sort_mode": "Alphabetical A-Z",
@@ -53,11 +55,13 @@ def load_games() -> list[Game]:
     with LIBRARY_FILE.open("r", encoding="utf-8") as file:
         raw_games = json.load(file)
 
-    if ensure_game_ids(raw_games):
-        with LIBRARY_FILE.open("w", encoding="utf-8") as file:
-            json.dump(raw_games, file, indent=2)
-
-    return [game_from_dict(item) for item in raw_games]
+    changed = ensure_game_ids(raw_games)
+    games = [game_from_dict(item) for item in raw_games]
+    for game in games:
+        changed = ensure_game_icon(game) or changed
+    if changed:
+        save_games(games)
+    return games
 
 
 def game_from_dict(item: dict) -> Game:
@@ -68,11 +72,15 @@ def game_from_dict(item: dict) -> Game:
         executable=item.get("executable", ""),
         game_id=game_id,
         cover=item.get("cover", ""),
+        icon_path=item.get("icon_path", ""),
+        icon_source=item.get("icon_source", ""),
         save_folder=item.get("save_folder", ""),
         last_played=item.get("last_played", ""),
         favorite=item.get("favorite", False),
         launch_args=item.get("launch_args", ""),
         run_as_admin=item.get("run_as_admin", False),
+        track_restarts=item.get("track_restarts", False),
+        restart_grace_seconds=item.get("restart_grace_seconds", 10),
         total_play_seconds=item.get("total_play_seconds", 0),
         launch_count=item.get("launch_count", 0),
         play_sessions=item.get("play_sessions", []),
@@ -91,10 +99,44 @@ def game_from_dict(item: dict) -> Game:
 
 def save_games(games: list[Game]) -> None:
     DATA_DIR.mkdir(exist_ok=True)
+    for game in games:
+        ensure_game_icon(game)
+    games_data = [asdict(game) for game in games]
+    ensure_game_ids(games_data)
     with LIBRARY_FILE.open("w", encoding="utf-8") as file:
-        games_data = [asdict(game) for game in games]
-        ensure_game_ids(games_data)
         json.dump(games_data, file, indent=2)
+
+
+def ensure_game_icon(game: Game) -> bool:
+    """Cache the executable icon so it survives uninstall or archive."""
+    executable = Path(game.executable) if game.executable else None
+    if executable is None or not executable.is_file():
+        return False
+
+    icon_path = ICONS_DIR / f"{game.game_id}.png"
+    if (
+        game.icon_path == str(icon_path)
+        and game.icon_source == str(executable)
+        and icon_path.is_file()
+    ):
+        return False
+
+    try:
+        from PySide6.QtCore import QFileInfo
+        from PySide6.QtWidgets import QFileIconProvider
+
+        icon = QFileIconProvider().icon(QFileInfo(str(executable)))
+        pixmap = icon.pixmap(64, 64)
+        if pixmap.isNull():
+            return False
+        ICONS_DIR.mkdir(parents=True, exist_ok=True)
+        if not pixmap.save(str(icon_path), "PNG"):
+            return False
+        game.icon_path = str(icon_path)
+        game.icon_source = str(executable)
+        return True
+    except (ImportError, OSError, RuntimeError):
+        return False
 
 
 def ensure_game_ids(games: list[dict]) -> bool:
@@ -238,6 +280,9 @@ def merge_game_dict(current: dict, incoming: dict) -> dict:
 
     if not merged.get("cover") and incoming.get("cover"):
         merged["cover"] = incoming["cover"]
+    if not merged.get("icon_path") and incoming.get("icon_path"):
+        merged["icon_path"] = incoming["icon_path"]
+        merged["icon_source"] = incoming.get("icon_source", "")
     if not merged.get("developer") and incoming.get("developer"):
         merged["developer"] = incoming["developer"]
     if not merged.get("publisher") and incoming.get("publisher"):
@@ -253,7 +298,7 @@ def merge_game_dict(current: dict, incoming: dict) -> dict:
     if not merged.get("notes") and incoming.get("notes"):
         merged["notes"] = incoming["notes"]
     incoming_status = incoming.get("status", DEFAULT_GAME_STATUS)
-    if incoming_status in {"On Hold", "Dropped"}:
+    if incoming_status == "Dropped":
         merged["status"] = incoming_status
     elif merged.get("status", DEFAULT_GAME_STATUS) == DEFAULT_GAME_STATUS:
         if incoming_status in GAME_STATUS_OPTIONS:
@@ -269,7 +314,14 @@ def load_archived_games() -> list[dict]:
     with ARCHIVE_FILE.open("r", encoding="utf-8") as file:
         archived_games = json.load(file)
 
-    if ensure_game_ids(archived_games):
+    changed = ensure_game_ids(archived_games)
+    for record in archived_games:
+        game = game_from_dict(record)
+        if ensure_game_icon(game):
+            record["icon_path"] = game.icon_path
+            record["icon_source"] = game.icon_source
+            changed = True
+    if changed:
         save_archived_games(archived_games)
 
     return archived_games
@@ -288,11 +340,17 @@ def load_archived_game_records(active_games: list[Game] | None = None) -> list[G
 def save_archived_games(games: list[dict]) -> None:
     DATA_DIR.mkdir(exist_ok=True)
     ensure_game_ids(games)
+    for record in games:
+        game = game_from_dict(record)
+        if ensure_game_icon(game):
+            record["icon_path"] = game.icon_path
+            record["icon_source"] = game.icon_source
     with ARCHIVE_FILE.open("w", encoding="utf-8") as file:
         json.dump(games, file, indent=2)
 
 
 def archive_removed_game(game: Game) -> None:
+    ensure_game_icon(game)
     archived_games = load_archived_games()
     archived_entry = asdict(game)
     archived_entry["removed_at"] = datetime.now().isoformat(timespec="seconds")
@@ -313,6 +371,8 @@ def restore_archived_game_data(game: Game) -> bool:
             continue
 
         game.game_id = archived_game.get("game_id", game.game_id)
+        game.icon_path = archived_game.get("icon_path", game.icon_path)
+        game.icon_source = archived_game.get("icon_source", game.icon_source)
         game.last_played = archived_game.get("last_played", game.last_played)
         game.total_play_seconds = archived_game.get("total_play_seconds", game.total_play_seconds)
         game.launch_count = archived_game.get("launch_count", game.launch_count)
@@ -432,12 +492,24 @@ def cover_backup_name(index: int, cover_path: Path) -> str:
     return f"covers/cover_{index:04d}{suffix}"
 
 
+def icon_backup_name(index: int, game: dict) -> str:
+    game_id = game.get("game_id") or f"game_{index:04d}"
+    return f"icons/{index:04d}_{game_id}.png"
+
+
 def save_backup_root(index: int, game: dict) -> str:
     game_id = game.get("game_id") or f"game_{index:04d}"
     return f"saves/{index:04d}_{game_id}"
 
 
 def write_game_assets_to_backup(backup: ZipFile, game: dict, index: int) -> None:
+    icon = game.get("icon_path", "")
+    icon_path = Path(icon)
+    if icon and icon_path.exists() and icon_path.is_file():
+        archive_name = icon_backup_name(index, game)
+        backup.write(icon_path, archive_name)
+        game["icon_path"] = archive_name
+
     cover = game.get("cover", "")
     cover_path = Path(cover)
     if cover and cover_path.exists() and cover_path.is_file():
@@ -485,6 +557,8 @@ def export_backup(destination: Path) -> None:
                     with source_path.open("r", encoding="utf-8") as file:
                         archived_games = json.load(file)
                     ensure_game_ids(archived_games)
+                    for index, game in enumerate(archived_games):
+                        write_game_assets_to_backup(backup, game, index)
                     backup.writestr(archive_name, json.dumps(archived_games, indent=2))
                 else:
                     backup.write(source_path, archive_name)
@@ -517,6 +591,8 @@ def restore_game_dict(current: dict, incoming: dict, options: dict | None = None
     restored = current.copy()
     stats = {"sessions_added": 0, "sessions_skipped": 0}
     restored["game_id"] = incoming.get("game_id", restored.get("game_id", ""))
+    restored["icon_path"] = incoming.get("icon_path", restored.get("icon_path", ""))
+    restored["icon_source"] = incoming.get("icon_source", restored.get("icon_source", ""))
     if not current:
         restored["title"] = incoming.get("title", "Untitled Game")
         restored["category"] = incoming.get("category", "Uncategorized")
@@ -754,6 +830,8 @@ def backup_games_with_restored_assets(
         games_data = json.loads(backup.read("games.json").decode("utf-8"))
         ensure_game_ids(games_data)
 
+    restore_icon_assets(backup, names, games_data)
+
     if not restore_saves:
         return games_data
 
@@ -776,6 +854,17 @@ def backup_games_with_restored_assets(
             destination.write_bytes(backup.read(name))
         game["save_folder"] = str(restored_folder)
     return games_data
+
+
+def restore_icon_assets(backup: ZipFile, names: set[str], games_data: list[dict]) -> None:
+    ICONS_DIR.mkdir(parents=True, exist_ok=True)
+    for game in games_data:
+        icon = game.get("icon_path", "")
+        if not isinstance(icon, str) or not icon.startswith("icons/") or icon not in names:
+            continue
+        destination = ICONS_DIR / Path(icon).name
+        destination.write_bytes(backup.read(icon))
+        game["icon_path"] = str(destination)
 
 
 def missing_executable_count(games: list[dict]) -> int:
@@ -908,6 +997,7 @@ def import_backup(source: Path, merge: bool = False) -> dict:
 
             if "archived_games.json" in names:
                 incoming_archived_games = json.loads(backup.read("archived_games.json").decode("utf-8"))
+                restore_icon_assets(backup, names, incoming_archived_games)
                 ensure_game_ids(incoming_archived_games)
                 if merge and ARCHIVE_FILE.exists():
                     with ARCHIVE_FILE.open("r", encoding="utf-8") as file:
