@@ -7,6 +7,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ("assets/app_icon.png", "assets"),
+        ("assets/LGM Eco Gaming Emblem.png", "assets"),
         ("assets/gear.png", "assets"),
         ("assets/logo/*.png", "assets/logo"),
         ("assets/sidebar ico/*.png", "assets/sidebar ico"),

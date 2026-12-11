@@ -1,8 +1,18 @@
+import random
 import sys
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QVBoxLayout,
+    QWidget,
+)
 
 from app_window import MainWindow
 from storage import load_settings
@@ -10,23 +20,36 @@ from styles import accent_tokens, build_stylesheet, theme_tokens
 from utils import build_app_icon
 
 
+STARTUP_MOTTOS = (
+    "Simple tracking for every game you play.",
+    "Offline, fast, and yours to keep.",
+    "Every game, every session, in one clean place.",
+    "Keep track. Play more.",
+)
+
+
 class StartupSplash(QWidget):
     def __init__(self, settings: dict) -> None:
         super().__init__(None, Qt.WindowType.SplashScreen | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedSize(520, 180)
+        self.setFixedSize(600, 200)
 
         theme = theme_tokens(settings)
         accent = accent_tokens(settings)
 
         panel = QFrame()
         panel.setObjectName("startupSplashPanel")
+        shadow = QGraphicsDropShadowEffect(panel)
+        shadow.setBlurRadius(24)
+        shadow.setOffset(0, 8)
+        shadow.setColor(QColor(0, 0, 0, 150))
+        panel.setGraphicsEffect(shadow)
         panel.setStyleSheet(
             f"""
             #startupSplashPanel {{
                 background: {theme["panel_bg"]};
-                border: 1px solid {accent["main"]};
-                border-radius: 16px;
+                border: 1px solid #16834a;
+                border-radius: 3px;
             }}
             QLabel {{
                 color: {theme["text"]};
@@ -34,12 +57,16 @@ class StartupSplash(QWidget):
             }}
             #startupSplashTitle {{
                 color: {theme["text_strong"]};
-                font-size: 19px;
+                font-size: 18px;
                 font-weight: 700;
             }}
             #startupSplashSubtitle {{
-                color: {accent["main"]};
+                color: #22a45a;
                 font-size: 13px;
+            }}
+            #startupSplashVersion {{
+                color: {theme["text_meta"]};
+                font-size: 11px;
             }}
             #startupSplashStatus {{
                 color: {theme["text_meta"]};
@@ -57,7 +84,7 @@ class StartupSplash(QWidget):
                 max-height: 6px;
             }}
             QProgressBar#startupSplashProgress::chunk {{
-                background: {accent["main"]};
+                background: #22a45a;
                 border-radius: 3px;
             }}
             """
@@ -78,9 +105,18 @@ class StartupSplash(QWidget):
         icon_label.setPixmap(rounded_pixmap)
         icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(10)
         title = QLabel("Lightweight Game Manager")
         title.setObjectName("startupSplashTitle")
-        subtitle = QLabel("Starting your local game library")
+        version = QLabel("v1.4.1")
+        version.setObjectName("startupSplashVersion")
+        title_row.addWidget(title)
+        title_row.addWidget(version)
+        title_row.addStretch(1)
+
+        subtitle = QLabel(random.choice(STARTUP_MOTTOS))
         subtitle.setObjectName("startupSplashSubtitle")
 
         self.status_label = QLabel("Initializing...")
@@ -103,15 +139,15 @@ class StartupSplash(QWidget):
 
         text_layout = QVBoxLayout()
         text_layout.setContentsMargins(0, 0, 0, 0)
-        text_layout.setSpacing(5)
-        text_layout.addWidget(title)
+        text_layout.setSpacing(4)
+        text_layout.addLayout(title_row)
         text_layout.addWidget(subtitle)
-        text_layout.addSpacing(8)
+        text_layout.addSpacing(6)
         text_layout.addLayout(status_row)
         text_layout.addWidget(self.progress_bar)
 
         content_layout = QHBoxLayout()
-        content_layout.setContentsMargins(24, 24, 24, 24)
+        content_layout.setContentsMargins(24, 20, 24, 20)
         content_layout.setSpacing(20)
         content_layout.addWidget(icon_label)
         content_layout.addLayout(text_layout, 1)
@@ -121,7 +157,7 @@ class StartupSplash(QWidget):
         panel_layout.addLayout(content_layout, 1)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(18, 12, 18, 14)
         layout.addWidget(panel)
 
         screen = QApplication.primaryScreen()

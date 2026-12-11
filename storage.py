@@ -32,11 +32,14 @@ DEFAULT_SETTINGS = {
     "card_row_spacing": 34,
     "show_card_titles": True,
     "show_card_ratings": False,
+    "rounded_card_corners": True,
     "show_playtime_rating": True,
     "show_cover_border": True,
     "card_border_thickness": 0,
     "show_animations": True,
+    "animate_activity_log": True,
     "show_card_hover_scale": True,
+    "show_card_hover_outline": True,
     "smooth_scrolling": False,
     "window_mode": "Windowed",
     "category_sort_mode": "Alphabetical A-Z",
@@ -82,6 +85,8 @@ def game_from_dict(item: dict) -> Game:
         track_restarts=item.get("track_restarts", False),
         restart_grace_seconds=item.get("restart_grace_seconds", 10),
         total_play_seconds=item.get("total_play_seconds", 0),
+        active_play_seconds=item.get("active_play_seconds", 0),
+        idle_play_seconds=item.get("idle_play_seconds", 0),
         launch_count=item.get("launch_count", 0),
         play_sessions=item.get("play_sessions", []),
         developer=item.get("developer", ""),
@@ -184,7 +189,7 @@ def game_dict_matches(left: dict, right: dict) -> bool:
 
 def merge_sessions(current_sessions: list[dict] | None, incoming_sessions: list[dict] | None) -> list[dict]:
     merged: list[dict] = []
-    seen: set[tuple] = set()
+    seen: dict[tuple, int] = {}
     for session in [*(current_sessions or []), *(incoming_sessions or [])]:
         key = (
             session.get("started_at", ""),
@@ -192,8 +197,11 @@ def merge_sessions(current_sessions: list[dict] | None, incoming_sessions: list[
             int(session.get("duration_seconds", 0)),
         )
         if key in seen:
+            index = seen[key]
+            if session.get("activity_tracking") == "foreground" and merged[index].get("activity_tracking") != "foreground":
+                merged[index] = session
             continue
-        seen.add(key)
+        seen[key] = len(merged)
         merged.append(session)
 
     return sorted(
@@ -207,7 +215,7 @@ def merge_sessions_with_stats(
     incoming_sessions: list[dict] | None,
 ) -> tuple[list[dict], dict]:
     merged: list[dict] = []
-    seen: set[tuple] = set()
+    seen: dict[tuple, int] = {}
     incoming_added = 0
     incoming_duplicates = 0
 
@@ -218,8 +226,11 @@ def merge_sessions_with_stats(
             int(session.get("duration_seconds", 0)),
         )
         if key in seen:
+            index = seen[key]
+            if session.get("activity_tracking") == "foreground" and merged[index].get("activity_tracking") != "foreground":
+                merged[index] = session
             continue
-        seen.add(key)
+        seen[key] = len(merged)
         merged.append(session)
 
     for session in incoming_sessions or []:
@@ -229,9 +240,12 @@ def merge_sessions_with_stats(
             int(session.get("duration_seconds", 0)),
         )
         if key in seen:
+            index = seen[key]
+            if session.get("activity_tracking") == "foreground" and merged[index].get("activity_tracking") != "foreground":
+                merged[index] = session
             incoming_duplicates += 1
             continue
-        seen.add(key)
+        seen[key] = len(merged)
         merged.append(session)
         incoming_added += 1
 
@@ -268,6 +282,10 @@ def merge_game_dict(current: dict, incoming: dict) -> dict:
         int(incoming.get("total_play_seconds", 0)),
         session_total,
     )
+    for key in ("active_play_seconds", "idle_play_seconds"):
+        session_key = "active_seconds" if key == "active_play_seconds" else "idle_seconds"
+        session_total = sum(int(session.get(session_key, 0) or 0) for session in sessions)
+        merged[key] = max(int(current.get(key, 0) or 0), int(incoming.get(key, 0) or 0), session_total)
     merged["launch_count"] = max(
         int(current.get("launch_count", 0)),
         int(incoming.get("launch_count", 0)),
@@ -375,6 +393,8 @@ def restore_archived_game_data(game: Game) -> bool:
         game.icon_source = archived_game.get("icon_source", game.icon_source)
         game.last_played = archived_game.get("last_played", game.last_played)
         game.total_play_seconds = archived_game.get("total_play_seconds", game.total_play_seconds)
+        game.active_play_seconds = archived_game.get("active_play_seconds", game.active_play_seconds)
+        game.idle_play_seconds = archived_game.get("idle_play_seconds", game.idle_play_seconds)
         game.launch_count = archived_game.get("launch_count", game.launch_count)
         game.play_sessions = archived_game.get("play_sessions", game.play_sessions or [])
         game.notes = archived_game.get("notes", game.notes)
@@ -623,7 +643,14 @@ def restore_game_dict(current: dict, incoming: dict, options: dict | None = None
 
     if options["playtime"]:
         if options.get("playtime_mode", "merge") == "overwrite":
-            for key in ("last_played", "total_play_seconds", "launch_count", "play_sessions"):
+            for key in (
+                "last_played",
+                "total_play_seconds",
+                "active_play_seconds",
+                "idle_play_seconds",
+                "launch_count",
+                "play_sessions",
+            ):
                 if key in incoming:
                     restored[key] = incoming[key]
         else:
@@ -638,6 +665,15 @@ def restore_game_dict(current: dict, incoming: dict, options: dict | None = None
                 int(incoming.get("total_play_seconds", 0)),
                 session_total,
             )
+            for key, session_key in (
+                ("active_play_seconds", "active_seconds"),
+                ("idle_play_seconds", "idle_seconds"),
+            ):
+                restored[key] = max(
+                    int(current.get(key, 0) or 0),
+                    int(incoming.get(key, 0) or 0),
+                    sum(int(session.get(session_key, 0) or 0) for session in sessions),
+                )
             restored["launch_count"] = max(
                 int(current.get("launch_count", 0)),
                 int(incoming.get("launch_count", 0)),

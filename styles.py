@@ -60,6 +60,14 @@ def accent_tokens(settings: dict | None = None) -> dict:
     return ACCENT_COLORS.get(accent_name, ACCENT_COLORS["Blue"])
 
 
+def blend_hex_colors(foreground: str, background: str, foreground_weight: float) -> str:
+    foreground_rgb = tuple(int(foreground[index:index + 2], 16) for index in (1, 3, 5))
+    background_rgb = tuple(int(background[index:index + 2], 16) for index in (1, 3, 5))
+    weight = max(0.0, min(1.0, foreground_weight))
+    blended = tuple(round(fg * weight + bg * (1 - weight)) for fg, bg in zip(foreground_rgb, background_rgb))
+    return "#" + "".join(f"{channel:02x}" for channel in blended)
+
+
 THEME_COLORS = {
     "Light": {
         "app_bg": "#f7f8fb",
@@ -122,6 +130,9 @@ def build_stylesheet(settings: dict | None = None) -> str:
     theme = theme_tokens(settings)
     button_hover_bg = theme["control_hover_bg"] or accent["hover"]
     card_border_thickness = 0
+    card_corner_radius = 8 if (settings or {}).get("rounded_card_corners", True) else 0
+    cover_corner_radius = 6 if (settings or {}).get("rounded_card_corners", True) else 0
+    placeholder_cover_bg = blend_hex_colors(accent["soft"], theme["cover_bg"], 0.62)
     cover_border_color = accent["border"] if (settings or {}).get("show_cover_border", True) else "transparent"
 
     return f"""
@@ -424,10 +435,70 @@ QPushButton:disabled {{
     background: {accent["soft"]};
     color: {accent["dark"]};
     border-color: {accent["border"]};
+    min-height: 0;
+    padding: 0;
 }}
 
 #toolbarActive:hover {{
     background: {accent["hover_active"]};
+}}
+
+#toolbarViewToggle {{
+    min-height: 0;
+    padding: 0;
+}}
+
+#librarySortButton {{
+    background: {theme["control_bg"]};
+    border: 1px solid {theme["control_border"]};
+    border-radius: 6px;
+    color: {theme["text"]};
+    font-size: 13px;
+    font-weight: 600;
+    padding: 0 10px;
+}}
+
+#librarySortButton:hover {{
+    background: {button_hover_bg};
+    border-color: {accent["border"]};
+}}
+
+#librarySortButton:checked {{
+    background: {theme["control_bg"]};
+    border-color: {accent["border"]};
+    color: {theme["text"]};
+}}
+
+#librarySortButton:pressed {{
+    background: {theme["control_bg"]};
+    color: {theme["text"]};
+}}
+
+#librarySortMenu {{
+    background: {theme["panel_bg"]};
+    border: 1px solid {theme["border"]};
+    padding: 5px;
+}}
+
+#librarySortMenu::item {{
+    color: {theme["text"]};
+    padding: 7px 12px;
+}}
+
+#librarySortMenu::item:selected,
+#librarySortMenu::item:checked {{
+    background: {accent["soft"]};
+    color: {accent["text"]};
+}}
+
+#librarySortMenu::item:disabled {{
+    color: {theme["disabled_text"]};
+}}
+
+#librarySortMenu::separator {{
+    height: 1px;
+    background: {theme["border"]};
+    margin: 5px 4px;
 }}
 
 #fullscreenExitButton {{
@@ -458,35 +529,28 @@ QPushButton:disabled {{
 #gameCard {{
     background: {theme["card_bg"]};
     border: {card_border_thickness}px solid {accent["border"] if card_border_thickness else "transparent"};
-    border-radius: 8px;
-}}
-
-#gameCard[selected="true"] {{
-    background: {accent["selected"]};
-    border-color: {accent["main"] if card_border_thickness else "transparent"};
+    border-radius: {card_corner_radius}px;
 }}
 
 #cover {{
     background: {theme["cover_bg"]};
     border: 2px solid {cover_border_color};
-    border-radius: 6px;
+    border-radius: {cover_corner_radius}px;
     color: {theme["text_muted"]};
 }}
 
 #cover[placeholder="true"] {{
-    background: {accent["soft"]};
+    background: {placeholder_cover_bg};
     border-color: {cover_border_color};
     color: {accent["text"]};
 }}
 
 #cover[placeholder="true"][selected="true"] {{
-    background: {accent["hover_active"]};
-    border-color: {accent["main"]};
-    color: {accent["dark"]};
+    border-color: #ffffff;
 }}
 
 #cover[placeholder="false"][selected="true"] {{
-    border-color: {accent["main"]};
+    border-color: #ffffff;
 }}
 
 #gameTitle {{
@@ -523,6 +587,53 @@ QPushButton:disabled {{
 }}
 
 #gameList::item:selected {{
+    background: {accent["soft"]};
+    color: {theme["selection_text"]};
+}}
+
+#completionStatusTotal {{
+    color: {theme["text_muted"]};
+    font-size: 11px;
+    font-weight: 500;
+}}
+
+#completionStatusTable {{
+    background: {theme["panel_bg"]};
+    alternate-background-color: {theme["panel_bg"]};
+    border: 1px solid {theme["border"]};
+    border-radius: 8px;
+    color: {theme["text"]};
+    selection-background-color: {accent["soft"]};
+    selection-color: {theme["selection_text"]};
+}}
+
+#completionStatusTable QWidget {{
+    background: {theme["panel_bg"]};
+    color: {theme["text"]};
+}}
+
+#completionStatusTable::viewport {{
+    background: {theme["panel_bg"]};
+    border-radius: 7px;
+}}
+
+#completionStatusTable QHeaderView::section {{
+    background: {theme["control_bg"]};
+    color: {theme["text_muted"]};
+    border: none;
+    border-bottom: 1px solid {theme["border"]};
+    font-size: 10px;
+    font-weight: 700;
+    padding: 5px 4px;
+}}
+
+#completionStatusTable::item {{
+    background: {theme["panel_bg"]};
+    border-bottom: 1px solid {theme["border"]};
+    padding: 3px 4px;
+}}
+
+#completionStatusTable::item:selected {{
     background: {accent["soft"]};
     color: {theme["selection_text"]};
 }}
@@ -664,6 +775,27 @@ QScrollBar:horizontal {{
     color: {theme["disabled_text"]};
 }}
 
+#playtimeActionButton {{
+    background: {theme["control_bg"]};
+    border: 1px solid {theme["control_border"]};
+    border-radius: 7px;
+    color: {theme["text"]};
+    min-height: 30px;
+    padding: 3px 11px;
+    spacing: 7px;
+}}
+
+#playtimeActionButton:hover {{
+    background: {accent["soft"]};
+    border-color: {accent["main"]};
+    color: {theme["text"]};
+}}
+
+#playtimeActionButton:pressed {{
+    background: {accent["hover_active"]};
+    border-color: {accent["main"]};
+}}
+
 #segmentedControl {{
     background: {theme["control_bg"]};
     border: 1px solid {theme["border"]};
@@ -698,6 +830,106 @@ QScrollBar:horizontal {{
     border-radius: 6px;
 }}
 
+#backupPageCard {{
+    background: {theme["panel_bg"]};
+    border: 1px solid {theme["border"]};
+    border-radius: 9px;
+}}
+
+#backupCardTitle {{
+    color: {theme["text"]};
+    font-size: 17px;
+    font-weight: 700;
+}}
+
+#backupSectionTitle {{
+    color: {theme["text"]};
+    font-size: 14px;
+    font-weight: 650;
+}}
+
+#backupEyebrow,
+#backupDataLabel {{
+    color: {theme["text_muted"]};
+    font-size: 12px;
+}}
+
+#backupActionTitle {{
+    color: {theme["text"]};
+    font-size: 15px;
+    font-weight: 650;
+}}
+
+#backupActionDescription {{
+    color: {theme["text_meta"]};
+    font-size: 12px;
+}}
+
+#backupDataValue {{
+    color: {theme["text"]};
+    font-size: 12px;
+}}
+
+#backupIntegrityValue[state="ok"] {{
+    color: #4ade80;
+    font-size: 12px;
+    font-weight: 650;
+}}
+
+#backupIntegrityValue[state="error"] {{
+    color: #f87171;
+    font-size: 12px;
+    font-weight: 650;
+}}
+
+#backupDivider {{
+    background: {theme["border"]};
+    border: none;
+}}
+
+#backupViewAllButton {{
+    background: transparent;
+    border: none;
+    color: {theme["text_muted"]};
+    padding: 3px 6px;
+}}
+
+#backupViewAllButton:hover {{
+    color: {accent["main"]};
+}}
+
+#backupActivityTable {{
+    background: transparent;
+    alternate-background-color: transparent;
+    border: none;
+    color: {theme["text"]};
+    gridline-color: {theme["border"]};
+    selection-background-color: {accent["soft"]};
+    selection-color: {theme["selection_text"]};
+}}
+
+#backupActivityTable QWidget {{
+    background: transparent;
+    color: {theme["text"]};
+}}
+
+#backupActivityTable QHeaderView::section {{
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid {theme["border"]};
+    color: {theme["text_muted"]};
+    font-size: 10px;
+    font-weight: 700;
+    padding: 5px 6px;
+}}
+
+#backupActivityTable::item {{
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid {theme["border"]};
+    padding: 4px 6px;
+}}
+
 #playtimeValue {{
     color: {theme["text"]};
     font-size: 18px;
@@ -730,6 +962,76 @@ QScrollBar:horizontal {{
     font-weight: 700;
 }}
 
+#trackingStateCard {{
+    background: #14212f;
+    border: 1px solid #344155;
+    border-radius: 8px;
+}}
+
+#trackingStateStatusLabel {{
+    color: #e7edf5;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+#trackingStateBadge {{
+    border-radius: 10px;
+    padding: 3px 6px;
+    font-size: 9px;
+    font-weight: 700;
+}}
+
+#trackingStateBadge[state="not_running"] {{
+    background: #263548;
+    color: #a3b1c2;
+}}
+
+#trackingStateBadge[state="active"] {{
+    background: #123b31;
+    color: #4ade80;
+}}
+
+#trackingStateBadge[state="idle"] {{
+    background: #40311f;
+    color: #fbbf24;
+}}
+
+#trackingStatePrimary {{
+    color: #f4f7fb;
+    font-size: 25px;
+    font-weight: 800;
+}}
+
+#trackingStatePrimary[state="not_running"] {{
+    color: #a3b1c2;
+}}
+
+#trackingStateDescription {{
+    font-size: 11px;
+}}
+
+#trackingStateDescription[state="not_running"] {{
+    color: #94a3b8;
+}}
+
+#trackingStateDescription[state="active"] {{
+    color: #4ade80;
+}}
+
+#trackingStateDescription[state="idle"] {{
+    color: #fbbf24;
+}}
+
+#trackingStateDivider {{
+    background: #344155;
+    max-height: 1px;
+}}
+
+#trackingStateFooter {{
+    color: #94a3b8;
+    font-size: 9px;
+}}
+
 #mainHeaderTitle {{
     color: {theme["text"]};
     font-size: 22px;
@@ -739,6 +1041,11 @@ QScrollBar:horizontal {{
 #mainHeaderSubtitle {{
     color: {theme["text_muted"]};
     font-size: 13px;
+}}
+
+#recentActivityLog {{
+    color: {theme["text_muted"]};
+    font-size: 11px;
 }}
 
 #emptyState {{
@@ -792,11 +1099,23 @@ QScrollBar:horizontal {{
 
 #detailCover {{
     background: {theme["cover_bg"]};
-    border: 1px solid {accent["border"]};
+    border: none;
     border-radius: 6px;
     color: {theme["text_muted"]};
     font-size: 16px;
     font-weight: 800;
+}}
+
+#playtimeCover {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+}}
+
+#playtimeCover[missingCover="true"] {{
+    background: rgba(125, 137, 153, 0.30);
+    border: 1px solid rgba(175, 187, 201, 0.24);
+    color: rgba(235, 240, 246, 0.90);
 }}
 
 #detailBodyText {{
@@ -811,6 +1130,17 @@ QScrollBar:horizontal {{
 #detailValue {{
     color: {theme["text"]};
     font-size: 14px;
+    font-weight: 600;
+}}
+
+#detailFieldLabel {{
+    color: {theme["text_muted"]};
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+#detailColumnDivider {{
+    color: {theme["border"]};
 }}
 
 #detailSectionTitle {{

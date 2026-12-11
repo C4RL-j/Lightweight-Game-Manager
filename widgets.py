@@ -1,13 +1,15 @@
 import math
+from datetime import datetime
 from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import QFileInfo, QPointF, Property, QEasingCurve, QPropertyAnimation, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFileIconProvider,
     QFrame,
     QGraphicsEffect,
+    QGraphicsOpacityEffect,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -27,7 +29,14 @@ from models import (
     GAME_STATUS_EMOJI,
     Game,
 )
-from utils import format_duration, format_rating_value, format_short_date, rating_color, rating_stars_text
+from utils import (
+    format_duration,
+    format_rating_value,
+    format_short_date,
+    rating_color,
+    rating_stars_text,
+    resource_path,
+)
 
 
 CARD_SPACING = 26
@@ -319,6 +328,9 @@ class DonutChart(QWidget):
         self.text_color = "#172033"
         self.muted_color = "#667085"
         self.background_color = "#ffffff"
+        self.segment_separator_color: str | None = None
+        self.segment_separator_width = 2.0
+        self.hovered_segment_label: str | None = None
         self.empty_message = "No data yet"
         self.setMinimumHeight(220)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -327,6 +339,8 @@ class DonutChart(QWidget):
 
     def set_data(self, data: list[tuple[str, int, str]], center_title: str = "Total") -> None:
         self.data = [(label, value, color) for label, value, color in data if value > 0]
+        if self.hovered_segment_label not in {label for label, _value, _color in self.data}:
+            self.hovered_segment_label = None
         self.center_title = center_title
         self.center_value = str(sum(value for _label, value, _color in self.data))
         self.update()
@@ -384,6 +398,7 @@ class DonutChart(QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         if self.center_at_point(event.position()):
+            self.set_hovered_segment(None)
             value_text = f"{self.center_value} game{'s' if self.center_value != '1' else ''}"
             QToolTip.showText(
                 event.globalPosition().toPoint(),
@@ -394,10 +409,12 @@ class DonutChart(QWidget):
 
         segment = self.segment_at_point(event.position())
         if segment is None:
+            self.set_hovered_segment(None)
             QToolTip.hideText()
             return
 
         label, value = segment
+        self.set_hovered_segment(label)
         total = sum(segment_value for _label, segment_value, _color in self.data)
         share = (value / total * 100) if total else 0
         value_text = f"{value} game{'s' if value != 1 else ''}" if self.center_title == "Games" else format_duration(value)
@@ -408,8 +425,15 @@ class DonutChart(QWidget):
         )
 
     def leaveEvent(self, event) -> None:
+        self.set_hovered_segment(None)
         QToolTip.hideText()
         super().leaveEvent(event)
+
+    def set_hovered_segment(self, label: str | None) -> None:
+        if self.hovered_segment_label == label:
+            return
+        self.hovered_segment_label = label
+        self.update()
 
     def mousePressEvent(self, event) -> None:
         if self.center_at_point(event.position()):
@@ -431,6 +455,11 @@ class DonutChart(QWidget):
         self.muted_color = muted_color
         if background_color is not None:
             self.background_color = background_color
+        self.update()
+
+    def set_segment_separator_color(self, color: str | None, width: float = 2.0) -> None:
+        self.segment_separator_color = color
+        self.segment_separator_width = max(1.0, width)
         self.update()
 
     def fitted_center_font(self, text: str, rect: QRectF, bold: bool, preferred_size: int, minimum_size: int) -> QFont:
@@ -467,12 +496,72 @@ class DonutChart(QWidget):
         total = sum(value for _label, value, _color in self.data)
         start_angle = 90 * 16
 
-        for _label, value, color in self.data:
+        boundary_angles: list[float] = []
+        cumulative_angle = 0.0
+        for index, (_label, value, color) in enumerate(self.data):
             span_angle = int(-360 * 16 * (value / total))
             painter.setBrush(QColor(color))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawPie(donut_rect, start_angle, span_angle)
             start_angle += span_angle
+            cumulative_angle += -span_angle / 16
+            if index < len(self.data) - 1:
+                boundary_angles.append(cumulative_angle)
+
+        if self.segment_separator_color and boundary_angles:
+            separator_pen = QPen(QColor(self.segment_separator_color), self.segment_separator_width)
+            painter.setPen(separator_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            center = donut_rect.center()
+            outer_radius = donut_rect.width() / 2
+            inner_radius = hole_size / 2
+            for angle in boundary_angles:
+                radians = math.radians(angle - 90)
+                direction_x = math.cos(radians)
+                direction_y = math.sin(radians)
+                inner_point = QPointF(
+                    center.x() + direction_x * inner_radius,
+                    center.y() + direction_y * inner_radius,
+                )
+                outer_point = QPointF(
+                    center.x() + direction_x * outer_radius,
+                    center.y() + direction_y * outer_radius,
+                )
+                painter.drawLine(inner_point, outer_point)
+
+        if self.hovered_segment_label is not None:
+            cumulative_angle = 0.0
+            for label, value, _color in self.data:
+                span_angle = 360 * (value / total)
+                if label == self.hovered_segment_label:
+                    center = donut_rect.center()
+                    outer_radius = donut_rect.width() / 2
+                    inner_radius = hole_size / 2
+                    inner_rect = QRectF(
+                        center.x() - inner_radius,
+                        center.y() - inner_radius,
+                        inner_radius * 2,
+                        inner_radius * 2,
+                    )
+                    start_radians = math.radians(cumulative_angle - 90)
+                    end_radians = math.radians(cumulative_angle + span_angle - 90)
+                    path = QPainterPath()
+                    path.moveTo(
+                        center.x() + math.cos(start_radians) * outer_radius,
+                        center.y() + math.sin(start_radians) * outer_radius,
+                    )
+                    path.arcTo(donut_rect, 90 - cumulative_angle, -span_angle)
+                    path.lineTo(
+                        center.x() + math.cos(end_radians) * inner_radius,
+                        center.y() + math.sin(end_radians) * inner_radius,
+                    )
+                    path.arcTo(inner_rect, 90 - (cumulative_angle + span_angle), span_angle)
+                    path.closeSubpath()
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor("#ffffff"), 2.0))
+                    painter.drawPath(path)
+                    break
+                cumulative_angle += span_angle
 
         hole_rect = QRectF(
             donut_rect.center().x() - (hole_size / 2),
@@ -521,6 +610,8 @@ class LineChart(QWidget):
         self.muted_color = "#667085"
         self.grid_color = "#eef1f5"
         self.empty_message = "No playtime data yet"
+        self.daily_mode = False
+        self.daily_month_label = ""
         self.setMinimumHeight(260)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
@@ -528,6 +619,11 @@ class LineChart(QWidget):
 
     def set_data(self, data: list[tuple[str, int]]) -> None:
         self.data = data
+        self.update()
+
+    def set_daily_mode(self, enabled: bool, month_label: str = "") -> None:
+        self.daily_mode = enabled
+        self.daily_month_label = month_label
         self.update()
 
     def set_empty_message(self, message: str) -> None:
@@ -547,31 +643,42 @@ class LineChart(QWidget):
         self.grid_color = grid_color
         self.update()
 
-    def nice_hour_scale(self, max_seconds: int) -> tuple[int, int]:
-        max_hours = max_seconds / 3600
-        if max_hours <= 1:
-            return 1, 1
-        if max_hours <= 4:
-            return 4, 1
-        if max_hours <= 10:
-            return 10, 2
-        if max_hours <= 25:
-            return 25, 5
-        if max_hours <= 50:
-            return 50, 10
-        if max_hours <= 100:
-            return 100, 20
+    def nice_time_scale(self, max_seconds: int) -> int:
+        steps = (60, 5 * 60, 15 * 60, 30 * 60, 60 * 60, 2 * 3600, 4 * 3600, 8 * 3600, 12 * 3600, 24 * 3600)
+        for step in steps:
+            if max_seconds <= step:
+                return step
+        hours = math.ceil(max_seconds / 3600)
+        return math.ceil(hours / 6) * 6 * 3600
 
-        step = 50
-        top = int(((max_hours + step - 1) // step) * step)
-        return max(step, top), step
+    @staticmethod
+    def axis_time_label(seconds: int) -> str:
+        if seconds < 60:
+            return f"{seconds}s"
+        if seconds < 3600:
+            minutes, remainder = divmod(seconds, 60)
+            return f"{minutes}m" if not remainder else f"{minutes}m {remainder}s"
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds_remainder = divmod(remainder, 60)
+        if seconds_remainder:
+            return f"{hours}h {minutes}m {seconds_remainder}s"
+        return f"{hours}h" if not minutes else f"{hours}h {minutes}m"
 
     def mouseMoveEvent(self, event) -> None:
         for x, y, label, seconds in self.point_positions:
             if abs(event.position().x() - x) <= 14 and abs(event.position().y() - y) <= 14:
+                if self.daily_mode and str(label).isdigit():
+                    hover_label = f"Day {label}"
+                elif self.daily_mode:
+                    try:
+                        hover_label = datetime.strptime(label, "%Y-%m-%d").strftime("%b %d").replace(" 0", " ")
+                    except ValueError:
+                        hover_label = label
+                else:
+                    hover_label = label
                 QToolTip.showText(
                     event.globalPosition().toPoint(),
-                    f"{label}: {format_duration(seconds)}\nClick to view sessions",
+                    f"{hover_label}: {format_duration(seconds)}\nClick to view sessions",
                     self,
                 )
                 return
@@ -602,7 +709,7 @@ class LineChart(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        chart_rect = self.rect().adjusted(58, 24, -24, -56)
+        chart_rect = self.rect().adjusted(54, 18, -18, -54)
         text_color = QColor(self.text_color)
         muted_color = QColor(self.muted_color)
         grid_color = QColor(self.grid_color)
@@ -620,37 +727,34 @@ class LineChart(QWidget):
             draw_empty_state(painter, self.rect(), self.empty_message)
             return
 
-        scale_hours, hour_step = self.nice_hour_scale(max_seconds)
-        scale_seconds = scale_hours * 3600
-        steps = max(1, scale_hours // hour_step)
+        scale_seconds = self.nice_time_scale(max_seconds)
+        steps = 4
         metrics = QFontMetrics(self.font())
 
-        painter.setPen(QPen(grid_color, 1))
+        grid_pen = QPen(grid_color, 1, Qt.PenStyle.DashLine)
+        painter.setPen(grid_pen)
         for step in range(steps + 1):
             y = chart_rect.bottom() - (chart_rect.height() * step / steps)
             painter.drawLine(chart_rect.left(), int(y), chart_rect.right(), int(y))
 
-            hours = step * hour_step
-            label = f"{hours}h"
+            label = self.axis_time_label(int(scale_seconds * step / steps))
             painter.setPen(muted_color)
             painter.drawText(
                 QRect(4, int(y - 9), chart_rect.left() - 10, 18),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 label,
             )
-            painter.setPen(QPen(grid_color, 1))
+            painter.setPen(grid_pen)
 
         point_count = len(self.data)
         gap = chart_rect.width() / max(1, point_count - 1)
         points: list[tuple[float, float]] = []
         for index, (label, seconds) in enumerate(self.data):
             x = chart_rect.left() + (gap * index)
-            painter.setPen(QPen(grid_color, 1))
-            painter.drawLine(int(x), chart_rect.top(), int(x), chart_rect.bottom())
-
-            y = chart_rect.bottom() - (chart_rect.height() * seconds / scale_seconds)
+            y = chart_rect.bottom() - (chart_rect.height() * min(seconds, scale_seconds) / scale_seconds)
             points.append((x, y))
-            self.point_positions.append((x, y, label, seconds))
+            if seconds > 0:
+                self.point_positions.append((x, y, label, seconds))
 
         fill_color = QColor(accent_color)
         fill_color.setAlpha(34)
@@ -661,38 +765,91 @@ class LineChart(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawPolygon(polygon)
 
-        painter.setPen(QPen(accent_color, 2))
-        for index in range(len(points) - 1):
-            x1, y1 = points[index]
-            x2, y2 = points[index + 1]
-            painter.drawLine(int(x1), int(y1), int(x2), int(y2))
+        if self.daily_mode:
+            for index, ((_label, seconds), (x, y)) in enumerate(zip(self.data, points)):
+                if seconds <= 0:
+                    continue
+                bar_color = QColor(accent_color)
+                bar_color.setAlpha(85)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bar_color)
+                painter.drawRoundedRect(QRectF(x - 5, y, 10, chart_rect.bottom() - y), 3, 3)
 
-        label_step = max(1, math.ceil(len(self.data) / 12))
+        line_path = QPainterPath(QPointF(*points[0]))
+        for index in range(1, len(points)):
+            x1, y1 = points[index - 1]
+            x2, y2 = points[index]
+            mid_x = (x1 + x2) / 2
+            line_path.cubicTo(mid_x, y1, mid_x, y2, x2, y2)
+        painter.setPen(QPen(accent_color, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(line_path)
+
+        if self.daily_mode:
+            label_indices = {0, len(self.data) - 1}
+            if all(str(label).isdigit() for label, _seconds in self.data):
+                label_indices.update(index for index, (label, _seconds) in enumerate(self.data)
+                                     if int(label) in {1, 7, 14, 21, 28})
+            else:
+                label_step = max(1, math.ceil(len(self.data) / 6))
+                label_indices.update(range(0, len(self.data), label_step))
+            label_indices.update(index for index, (_label, seconds) in enumerate(self.data) if seconds > 0)
+        else:
+            label_indices = set(range(0, len(self.data), max(1, math.ceil(len(self.data) / 6))))
+            label_indices.update({0, len(self.data) - 1})
+        if self.daily_mode and len(label_indices) > 1:
+            anchor_indices = {0, len(self.data) - 1}
+            if all(str(label).isdigit() for label, _seconds in self.data):
+                anchor_indices.update(
+                    index for index, (label, _seconds) in enumerate(self.data)
+                    if int(label) in {1, 7, 14, 21, 28}
+                )
+            else:
+                anchor_indices.update(range(0, len(self.data), max(1, math.ceil(len(self.data) / 6))))
+            kept_indices = set(anchor_indices)
+            spacing = 22 if all(str(label).isdigit() for label, _seconds in self.data) else 54
+            for index in sorted(label_indices - anchor_indices):
+                x = points[index][0]
+                if all(abs(x - points[kept][0]) >= spacing for kept in kept_indices):
+                    kept_indices.add(index)
+            label_indices = kept_indices
         for index, ((label, seconds), (x, y)) in enumerate(zip(self.data, points)):
-            painter.setBrush(accent_color if seconds else QColor(self.grid_color))
-            painter.setPen(Qt.PenStyle.NoPen)
-            point_size = 9 if seconds else 5
-            painter.drawEllipse(QRectF(x - point_size / 2, y - point_size / 2, point_size, point_size))
-
-            should_draw_label = (
-                len(self.data) <= 16
-                or index == 0
-                or index == len(self.data) - 1
-                or index % label_step == 0
-            )
-            if not should_draw_label:
+            if seconds > 0:
+                painter.setBrush(accent_color)
+                painter.setPen(QPen(QColor(self.text_color), 1.5))
+                painter.drawEllipse(QRectF(x - 4, y - 4, 8, 8))
+            if index not in label_indices:
                 continue
-
             painter.setPen(muted_color)
-            label_text = metrics.elidedText(label, Qt.TextElideMode.ElideRight, 34)
+            if self.daily_mode and str(label).isdigit():
+                day = int(label)
+                if day == 1 or day == len(self.data) or day in {7, 14, 21, 28}:
+                    label_text = f"{self.daily_month_label} {day}" if self.daily_month_label else str(day)
+                else:
+                    label_text = str(day)
+            elif self.daily_mode:
+                try:
+                    label_text = datetime.strptime(label, "%Y-%m-%d").strftime("%b %d").replace(" 0", " ")
+                except ValueError:
+                    label_text = str(label)
+            else:
+                label_text = str(label)
+            label_text = metrics.elidedText(label_text, Qt.TextElideMode.ElideRight, 52)
             painter.drawText(
-                QRect(int(x - 20), chart_rect.bottom() + 10, 40, 18),
+                QRect(int(x - 28), chart_rect.bottom() + 8, 56, 18),
                 Qt.AlignmentFlag.AlignCenter,
                 label_text,
             )
 
         total_seconds = sum(seconds for _label, seconds in self.data)
         peak_label, peak_seconds = max(self.data, key=lambda item: item[1])
+        if self.daily_mode and str(peak_label).isdigit():
+            peak_label = f"Day {peak_label}"
+        elif self.daily_mode:
+            try:
+                peak_label = datetime.strptime(peak_label, "%Y-%m-%d").strftime("%b %d").replace(" 0", " ")
+            except ValueError:
+                pass
         painter.setPen(text_color)
         painter.drawText(
             QRect(chart_rect.left(), self.rect().bottom() - 24, chart_rect.width(), 18),
@@ -1080,6 +1237,7 @@ class GameCard(QFrame):
     show_ratings = False
     animations_enabled = True
     hover_scale_enabled = True
+    hover_outline_enabled = True
 
     @classmethod
     def set_cover_size(cls, size_name: str) -> None:
@@ -1135,20 +1293,19 @@ class GameCard(QFrame):
 
     def enterEvent(self, event) -> None:
         self._is_hovered = True
-        if self.animations_enabled:
+        if self.hover_outline_enabled:
             self.animate_hover(1.0)
         if self.hover_scale_enabled:
-            self.animate_card_scale(1.025)
+            self.animate_card_scale(1.07)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._is_hovered = False
-        if self.animations_enabled:
+        if self.hover_outline_enabled:
             self.animate_hover(0.0)
-            if self.hover_scale_enabled:
-                self.animate_card_scale(1.0)
+        if self.hover_scale_enabled:
+            self.animate_card_scale(1.0)
         else:
-            self.hoverProgress = 0.0
             self.clear_card_scale()
         super().leaveEvent(event)
 
@@ -1194,9 +1351,8 @@ class GameCard(QFrame):
         if not self.isVisible():
             return
         if not self.animations_enabled:
-            self.hoverProgress = 0.0
+            self.hoverProgress = progress
             return
-
         self.hover_animation.stop()
         self.hover_animation.setStartValue(self.hoverProgress)
         self.hover_animation.setEndValue(progress)
@@ -1204,9 +1360,8 @@ class GameCard(QFrame):
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
-        if self._hover_progress <= 0:
+        if self._hover_progress <= 0 or not self.hover_outline_enabled:
             return
-
         from styles import accent_tokens
 
         painter = QPainter(self)
@@ -1251,6 +1406,30 @@ class GameCard(QFrame):
                 )
 
         if cover.property("placeholder"):
+            emblem_path = resource_path("assets/LGM Eco Gaming Emblem.png")
+            emblem_pixmap = QPixmap(str(emblem_path)) if emblem_path.is_file() else QPixmap()
+            if not emblem_pixmap.isNull():
+                emblem_size = max(48, min(self.cover_width - 20, int(self.cover_height * 0.5)))
+                emblem_pixmap = emblem_pixmap.scaled(
+                    emblem_size,
+                    emblem_size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                emblem = QLabel(cover)
+                emblem.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                emblem.setStyleSheet("background: transparent; border: none;")
+                emblem.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                emblem.setPixmap(emblem_pixmap)
+                emblem.setGeometry(
+                    (self.cover_width - emblem_pixmap.width()) // 2,
+                    (self.cover_height - emblem_pixmap.height()) // 2,
+                    emblem_pixmap.width(),
+                    emblem_pixmap.height(),
+                )
+                opacity = QGraphicsOpacityEffect(emblem)
+                opacity.setOpacity(0.14)
+                emblem.setGraphicsEffect(opacity)
             self.fit_cover_placeholder_text(cover)
 
         return cover
@@ -1465,6 +1644,13 @@ class GameGrid(QWidget):
     def set_spacing(cls, column_spacing: int, row_spacing: int) -> None:
         cls.column_spacing = max(0, column_spacing)
         cls.row_spacing = max(0, row_spacing)
+
+    def apply_spacing(self) -> None:
+        self.grid.setHorizontalSpacing(self.column_spacing)
+        self.grid.setVerticalSpacing(self.row_spacing)
+        self.grid.invalidate()
+        self.grid.activate()
+        self.reflow(self.column_count())
 
     def __init__(self, games: list[Game]) -> None:
         super().__init__()

@@ -46,6 +46,8 @@ class Game:
     track_restarts: bool = False
     restart_grace_seconds: int = 10
     total_play_seconds: int = 0
+    active_play_seconds: int = 0
+    idle_play_seconds: int = 0
     launch_count: int = 0
     play_sessions: list[dict] | None = None
     developer: str = ""

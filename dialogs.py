@@ -8,9 +8,10 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import quote_plus, urlencode
 from urllib.request import Request, urlopen
+from zipfile import BadZipFile, ZipFile
 
-from PySide6.QtCore import QObject, QDate, QRunnable, QThreadPool, Qt, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QObject, QDate, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -30,8 +31,10 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QProgressBar,
+    QPushButton,
     QScrollArea,
     QSlider,
+    QSizePolicy,
     QSpinBox,
     QStyle,
     QTabWidget,
@@ -448,6 +451,651 @@ def fallback_game_icon(size: int = 24) -> QIcon:
     return square_question_icon(size)
 
 
+class BackupMetricButton(QPushButton):
+    """Clickable backup summary card with explicitly positioned text."""
+
+    def __init__(self, label: str, value: object, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.metric_label = label
+        self.metric_value = str(value)
+        self.setAccessibleName(f"Show {label} in this backup: {self.metric_value}")
+        self.setFixedHeight(68)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        label_font = QFont(self.font())
+        label_font.setPixelSize(12)
+        label_font.setWeight(QFont.Weight.Normal)
+        painter.setFont(label_font)
+        painter.setPen(QColor("#9aa8b6"))
+        label_metrics = QFontMetrics(label_font)
+        label_height = label_metrics.height()
+
+        value_font = QFont(self.font())
+        value_font.setPixelSize(18)
+        value_font.setWeight(QFont.Weight.Bold)
+        painter.setFont(value_font)
+        painter.setPen(QColor("#f7fbff"))
+        value_metrics = QFontMetrics(value_font)
+
+        # Center the two text lines as a group using the button's actual
+        # rendered height, so the number stays visible even if a style or
+        # platform constrains the card shorter than its preferred height.
+        gap = 3
+        total_text_height = label_height + gap + value_metrics.height()
+        top = max(1, (self.height() - total_text_height) // 2)
+        painter.setFont(label_font)
+        painter.setPen(QColor("#9aa8b6"))
+        painter.drawText(12, top + label_metrics.ascent(), self.metric_label)
+        painter.setFont(value_font)
+        painter.setPen(QColor("#f7fbff"))
+        value_baseline = top + label_height + gap + value_metrics.ascent()
+        painter.drawText(12, value_baseline, self.metric_value)
+
+
+class ValidateBackupDialog(QDialog):
+    def __init__(self, summary: dict, backup_path: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.summary = summary
+        self.backup_path = backup_path
+        self.is_valid = bool(summary.get("valid"))
+        self.technical_details_visible = False
+        self.setObjectName("validateBackupDialog")
+        self.setWindowTitle("Validate Backup")
+        if parent is not None and not parent.windowIcon().isNull():
+            self.setWindowIcon(parent.windowIcon())
+        self.setFixedWidth(560)
+
+        hero = QFrame()
+        self.warning_flash_target = hero
+        hero.setObjectName("validateHeroValid" if self.is_valid else "validateHeroInvalid")
+        hero_layout = QHBoxLayout(hero)
+        hero_layout.setContentsMargins(16, 12, 14, 12)
+        hero_layout.setSpacing(12)
+
+        status_icon = QLabel()
+        status_icon.setObjectName("validateStatusIcon")
+        status_icon.setPixmap(self.shield_icon(self.is_valid))
+        status_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_icon.setFixedSize(40, 40)
+        hero_layout.addWidget(status_icon)
+
+        hero_text_layout = QVBoxLayout()
+        hero_text_layout.setContentsMargins(0, 0, 0, 0)
+        hero_text_layout.setSpacing(3)
+        hero_title = QLabel("Backup File is Healthy" if self.is_valid else "Backup File is Invalid")
+        hero_title.setObjectName("validateHeroTitle")
+        if self.summary.get("error"):
+            subtitle_text = "The selected file could not be read as a backup."
+        else:
+            backup_kind = "Full Library" if summary.get("backup_type") == "full_library" else "Selected Games"
+            readiness = "Safe to restore" if self.is_valid else "Not ready to restore"
+            subtitle_text = f"{backup_kind}  •  {self.format_size(int(summary.get('size', 0)))}  •  {readiness}"
+        hero_subtitle = QLabel(subtitle_text)
+        hero_subtitle.setObjectName("validateHeroSubtitle")
+        hero_text_layout.addWidget(hero_title)
+        hero_text_layout.addWidget(hero_subtitle)
+        hero_layout.addLayout(hero_text_layout, 1)
+
+        status_pill = QLabel("● Valid" if self.is_valid else "● Invalid")
+        status_pill.setObjectName("validateStatusPillValid" if self.is_valid else "validateStatusPillInvalid")
+        status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_pill.setFixedHeight(26)
+        hero_layout.addWidget(status_pill)
+
+        metrics = QGridLayout()
+        metrics.setContentsMargins(0, 0, 0, 0)
+        metrics.setHorizontalSpacing(10)
+        metrics.setVerticalSpacing(10)
+        metric_values = (
+            ("Active Games", summary.get("active_total", 0)),
+            ("Archived Records", summary.get("archived_total", 0)),
+            ("Cover Files", summary.get("covers", 0)),
+            ("Save Files", summary.get("save_files", 0)),
+        )
+        for index, (label_text, value) in enumerate(metric_values):
+            metric = BackupMetricButton(label_text, value)
+            metric.setObjectName("validateMetricButton")
+            metric.setToolTip(f"Click to view {label_text.lower()} in this backup.")
+            metrics.addWidget(metric, index // 2, index % 2)
+            metric.clicked.connect(lambda _checked=False, section=label_text: self.show_backup_contents(section))
+
+        self.details_toggle = QPushButton("▸ Show Technical Details")
+        self.details_toggle.setObjectName("validateDetailsToggle")
+        self.details_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.details_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.details_toggle.clicked.connect(self.toggle_technical_details)
+        toggle_row = QWidget()
+        toggle_row_layout = QHBoxLayout(toggle_row)
+        toggle_row_layout.setContentsMargins(0, 0, 10, 0)
+        toggle_row_layout.setSpacing(8)
+        toggle_row_layout.addWidget(self.details_toggle, 1)
+        folder_icon_label = QLabel()
+        folder_icon_label.setPixmap(self.folder_icon())
+        folder_icon_label.setFixedSize(18, 18)
+        folder_icon_label.setToolTip("Technical details are available below.")
+        folder_icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        toggle_row_layout.addWidget(folder_icon_label, 0, Qt.AlignmentFlag.AlignCenter)
+
+        details = QFrame()
+        details.setObjectName("validateDetailsPanel")
+        details_layout = QGridLayout(details)
+        details_layout.setContentsMargins(12, 10, 12, 10)
+        details_layout.setHorizontalSpacing(10)
+        details_layout.setVerticalSpacing(7)
+        details_layout.setColumnMinimumWidth(0, 84)
+        details_layout.setColumnStretch(1, 1)
+
+        self.add_detail_row(details_layout, 0, "File Name", backup_path.name, copy_text=str(backup_path))
+        self.add_detail_row(details_layout, 1, "Location", str(backup_path.parent))
+        self.add_detail_row(
+            details_layout, 2, "Settings File",
+            "Included" if summary.get("has_settings") else "Not included",
+            on_click=lambda _checked=False: self.show_backup_contents("Settings"),
+        )
+        self.add_detail_row(
+            details_layout, 3, "Archived History",
+            "Included" if summary.get("has_archived") else "Not included",
+            on_click=lambda _checked=False: self.show_backup_contents("Archived History"),
+        )
+        if summary.get("error"):
+            integrity_text = str(summary["error"])
+        else:
+            missing_ids = int(summary.get("missing_game_ids", 0))
+            if not self.is_valid:
+                integrity_text = "Failed"
+            elif missing_ids:
+                integrity_text = f"Warning ({missing_ids} missing game_id records)"
+            else:
+                integrity_text = "Passed (0 missing game_id records)"
+        self.add_detail_row(details_layout, 4, "Integrity Check", integrity_text)
+        details.setVisible(False)
+        self.details_panel = details
+        details_container = QFrame()
+        details_container.setObjectName("validateDetailsContainer")
+        details_container_layout = QVBoxLayout(details_container)
+        details_container_layout.setContentsMargins(0, 0, 0, 0)
+        details_container_layout.setSpacing(0)
+        details_container_layout.addWidget(toggle_row)
+        details_container_layout.addWidget(details)
+        self.details_container = details_container
+
+        footer = QFrame()
+        footer.setObjectName("validateFooter")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 8, 14, 10)
+        footer_layout.setSpacing(8)
+        footer_layout.addStretch(1)
+        close_button = QPushButton("Close")
+        close_button.setObjectName("validateCloseButton")
+        close_button.setFixedSize(76, 32)
+        close_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        close_button.clicked.connect(self.reject)
+        footer_layout.addWidget(close_button)
+        if self.is_valid:
+            restore_button = QPushButton("Restore Now")
+            restore_button.setObjectName("validateRestoreButton")
+            restore_button.setFixedSize(142, 32)
+            restore_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            restore_button.clicked.connect(self.accept)
+            footer_layout.addWidget(restore_button)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(hero)
+        body = QWidget()
+        body.setObjectName("validateBody")
+        body.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(14, 14, 14, 12)
+        body_layout.setSpacing(10)
+        body_layout.addLayout(metrics)
+        body_layout.addWidget(details_container)
+        layout.addWidget(body, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(footer)
+        self.apply_dialog_style()
+        self.adjustSize()
+        self.collapsed_height = self.height()
+        self.expanded_height: int | None = None
+        self.setFixedHeight(self.collapsed_height)
+        self.warning_flash_state = False
+        self.warning_flash_timer = QTimer(self)
+        self.warning_flash_timer.setInterval(450)
+        self.warning_flash_timer.timeout.connect(self.toggle_warning_flash)
+        self.finished.connect(self.stop_warning_flash)
+
+    def start_warning_flash(self) -> None:
+        if not self.warning_flash_timer.isActive():
+            self.warning_flash_state = False
+            self.toggle_warning_flash()
+            self.warning_flash_timer.start()
+
+    def toggle_warning_flash(self) -> None:
+        self.warning_flash_state = not self.warning_flash_state
+        if self.warning_flash_state:
+            self.warning_flash_target.setStyleSheet("background: #7f1d1d; border: 2px solid #ef4444;")
+        else:
+            self.warning_flash_target.setStyleSheet("")
+
+    def stop_warning_flash(self, *_args) -> None:
+        self.warning_flash_timer.stop()
+        self.warning_flash_state = False
+        self.warning_flash_target.setStyleSheet("")
+
+    @staticmethod
+    def shield_icon(valid: bool) -> QPixmap:
+        pixmap = QPixmap(42, 42)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        shield = QPainterPath()
+        shield.moveTo(21, 1)
+        shield.lineTo(39, 8)
+        shield.lineTo(37, 24)
+        shield.cubicTo(35, 32, 28, 38, 21, 41)
+        shield.cubicTo(14, 38, 7, 32, 5, 24)
+        shield.lineTo(3, 8)
+        shield.closeSubpath()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#4dc98b" if valid else "#f87171"))
+        painter.drawPath(shield)
+        painter.setPen(QPen(QColor("#123b2c" if valid else "#4a1d24"), 3.2, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if valid:
+            painter.drawLine(12, 21, 18, 27)
+            painter.drawLine(18, 27, 30, 14)
+        else:
+            painter.drawLine(21, 12, 21, 24)
+            painter.drawPoint(21, 30)
+        painter.end()
+        return pixmap
+
+    @staticmethod
+    def folder_icon() -> QPixmap:
+        pixmap = QPixmap(18, 18)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#38bdf8"))
+        folder = QPainterPath()
+        folder.moveTo(2, 4)
+        folder.lineTo(7, 4)
+        folder.lineTo(9, 6)
+        folder.lineTo(16, 6)
+        folder.lineTo(16, 14)
+        folder.lineTo(2, 14)
+        folder.closeSubpath()
+        painter.drawPath(folder)
+        painter.setBrush(QColor("#7dd3fc"))
+        painter.drawRect(3, 7, 12, 1)
+        painter.end()
+        return pixmap
+
+    @staticmethod
+    def format_size(size: int) -> str:
+        value = float(size)
+        for unit in ("B", "KB", "MB", "GB"):
+            if value < 1024 or unit == "GB":
+                return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+            value /= 1024
+        return f"{value:.1f} GB"
+
+    def show_backup_contents(self, section: str) -> None:
+        self.display_backup_contents(self.backup_path, section, self)
+
+    @staticmethod
+    def display_backup_contents(backup_path: Path, section: str, parent: QWidget) -> None:
+        try:
+            with ZipFile(backup_path, "r") as backup:
+                members = list(dict.fromkeys(name for name in backup.namelist() if not name.endswith("/")))
+
+                def read_games(member: str) -> list[dict]:
+                    if member not in members:
+                        return []
+                    data = json.loads(backup.read(member).decode("utf-8"))
+                    return data if isinstance(data, list) else []
+
+                active_games = read_games("games.json")
+                archived_games = read_games("archived_games.json")
+                all_games = active_games + archived_games
+                rows: list[list[str]] = []
+                thumbnails: dict[int, bytes] = {}
+
+                if section in {"Active Games", "Archived Records", "Archived History"}:
+                    show_active = section == "Active Games"
+                    games = active_games if show_active else archived_games
+                    headers = ["Game", "Category", "Status", "Rating", "Executable"]
+                    for game in games:
+                        rating = float(game.get("rating", 0) or 0)
+                        rows.append([
+                            str(game.get("title") or "Untitled"),
+                            str(game.get("category") or "Uncategorized"),
+                            str(game.get("status") or "—"),
+                            f"★ {rating:.1f}" if rating > 0 else "Not rated",
+                            Path(str(game.get("executable") or "")).name or "—",
+                        ])
+                    title = "Active Games" if show_active else "Archived Records"
+                elif section == "Cover Files":
+                    headers = ["Preview", "Cover File", "Game", "Size"]
+                    cover_owners: dict[str, str] = {}
+                    for game in all_games:
+                        cover_member = str(game.get("cover", ""))
+                        if cover_member.startswith("covers/"):
+                            cover_owners.setdefault(cover_member, str(game.get("title") or "Unknown game"))
+                    cover_members = [name for name in members if name.startswith("covers/")]
+                    for member in cover_members:
+                        row_index = len(rows)
+                        rows.append([
+                            "",
+                            Path(member).name,
+                            cover_owners.get(member, "—"),
+                            ValidateBackupDialog.format_size(backup.getinfo(member).file_size),
+                        ])
+                        thumbnails[row_index] = backup.read(member)
+                    title = "Cover Files"
+                elif section == "Save Files":
+                    headers = ["File", "Game", "Size"]
+                    save_members = [name for name in members if name.startswith("saves/")]
+                    for member in save_members:
+                        owner = "—"
+                        relative_name = member
+                        for game in all_games:
+                            save_root = str(game.get("save_folder", "")).rstrip("/")
+                            if save_root and member.startswith(f"{save_root}/"):
+                                owner = str(game.get("title") or "Unknown game")
+                                relative_name = member[len(save_root) + 1:]
+                                break
+                        rows.append([relative_name, owner, ValidateBackupDialog.format_size(backup.getinfo(member).file_size)])
+                    title = "Save Files"
+                elif section == "Settings":
+                    headers = ["Setting", "Value"]
+                    if "settings.json" in members:
+                        settings = json.loads(backup.read("settings.json").decode("utf-8"))
+                        if isinstance(settings, dict):
+                            rows = [
+                                [str(key), json.dumps(value, ensure_ascii=False)]
+                                for key, value in settings.items()
+                            ]
+                    title = "Settings"
+                elif section == "Missing Game IDs":
+                    headers = ["Library", "Game", "Category", "Status"]
+                    for library_name, games in (("Active", active_games), ("Archived", archived_games)):
+                        for game in games:
+                            if not game.get("game_id"):
+                                rows.append([
+                                    library_name,
+                                    str(game.get("title") or "Untitled"),
+                                    str(game.get("category") or "Uncategorized"),
+                                    str(game.get("status") or "—"),
+                                ])
+                    title = "Records Missing Game IDs"
+                else:
+                    return
+        except (OSError, BadZipFile, KeyError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            QMessageBox.warning(parent, "Backup Contents", f"Could not read this backup section:\n{error}")
+            return
+
+        BackupContentsDialog(title, headers, rows, thumbnails, parent).exec()
+
+    def add_detail_row(
+        self,
+        layout: QGridLayout,
+        row: int,
+        key: str,
+        value: str,
+        copy_text: str | None = None,
+        on_click=None,
+    ) -> None:
+        key_label = QLabel(key)
+        key_label.setObjectName("validateDetailKey")
+        value_label = QLabel(value)
+        value_label.setObjectName("validateDetailValue")
+        value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        value_label.setWordWrap(False)
+        value_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        value_label.setToolTip(value)
+        layout.addWidget(key_label, row, 0)
+        layout.addWidget(value_label, row, 1)
+        if copy_text is not None:
+            copy_button = QPushButton("Copy")
+            copy_button.setObjectName("validateCopyPathButton")
+            copy_button.setFixedSize(42, 22)
+            copy_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            copy_button.setToolTip("Copy backup file path")
+            copy_button.clicked.connect(lambda _checked=False, text=copy_text: QApplication.clipboard().setText(text))
+            layout.addWidget(copy_button, row, 2)
+        elif on_click is not None:
+            view_button = QPushButton("View")
+            view_button.setObjectName("validateCopyPathButton")
+            view_button.setFixedSize(42, 22)
+            view_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            view_button.setToolTip(f"View {key.lower()} contents")
+            view_button.clicked.connect(on_click)
+            layout.addWidget(view_button, row, 2)
+
+    def toggle_technical_details(self) -> None:
+        self.technical_details_visible = not self.technical_details_visible
+        self.details_panel.setVisible(self.technical_details_visible)
+        self.details_toggle.setText(
+            "▾ Hide Technical Details" if self.technical_details_visible else "▸ Show Technical Details"
+        )
+        if self.layout() is not None:
+            self.layout().activate()
+        if self.technical_details_visible:
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)
+            if self.expanded_height is None:
+                self.adjustSize()
+                self.expanded_height = self.height()
+            else:
+                self.resize(self.width(), self.expanded_height)
+            self.setFixedHeight(self.expanded_height)
+        else:
+            self.setFixedHeight(self.collapsed_height)
+
+    def apply_dialog_style(self) -> None:
+        self.setStyleSheet(f"""
+            #validateBackupDialog {{ background: #0b141d; color: #e5edf5; }}
+            #validateHeroValid {{ background: #102b25; border-top: 1px solid #245744; border-bottom: 1px solid #245744; }}
+            #validateHeroInvalid {{ background: #2b1a20; border-top: 1px solid #70404a; border-bottom: 1px solid #70404a; }}
+            #validateHeroTitle {{ color: #f7fbff; font-size: 17px; font-weight: 750; }}
+            #validateHeroSubtitle {{ color: #b5c0cc; font-size: 12px; }}
+            #validateStatusPillValid {{ background: #174b39; border: 1px solid #276749; border-radius: 12px; color: #86efac; padding: 3px 10px; font-size: 12px; font-weight: 650; }}
+            #validateStatusPillInvalid {{ background: #52282e; border: 1px solid #7f3b43; border-radius: 12px; color: #fca5a5; padding: 3px 10px; font-size: 12px; font-weight: 650; }}
+            #validateMetricButton {{ background: #111d28; border: 1px solid #2c3b4b; border-radius: 7px; text-align: left; padding: 0; }}
+            #validateMetricButton:hover {{ background: #172635; border-color: #3b7898; }}
+            #validateMetricButton:pressed {{ background: #1c2e3f; }}
+            #validateDetailsContainer {{ background: #111d28; border: 1px solid #2c3b4b; border-radius: 7px; }}
+            #validateDetailsPanel {{ background: transparent; border: none; border-top: 1px solid #2c3b4b; }}
+            #validateMetricLabel, #validateDetailKey {{ color: #9aa8b6; font-size: 12px; }}
+            #validateMetricValue {{ color: #f7fbff; font-size: 19px; font-weight: 750; }}
+            #validateDetailsToggle {{ background: transparent; border: none; border-radius: 6px; color: #58b9e8; text-align: left; padding: 4px 12px; min-height: 30px; font-weight: 650; outline: none; }}
+            #validateDetailsToggle:hover {{ background: #162635; }}
+            #validateDetailsToggle:focus {{ outline: none; }}
+            #validateDetailValue {{ color: #e5edf5; font-size: 12px; }}
+            #validateFooter {{ background: #0b141d; border-top: 1px solid #243241; }}
+            #validateCloseButton, #validateRestoreButton {{ background: #1a2937; border: 1px solid #34485a; border-radius: 5px; color: #e5edf5; padding: 4px 10px; min-height: 20px; }}
+            #validateCopyPathButton {{ background: transparent; border: none; border-radius: 0; color: #9aa8b6; padding: 0; min-height: 0; }}
+            #validateCopyPathButton:hover {{ color: #cbd5e1; }}
+            #validateCloseButton:hover {{ background: #243747; }}
+            #validateRestoreButton {{ background: #33495b; border-color: #465d70; color: #f2f6fa; font-weight: 650; }}
+            #validateRestoreButton:hover {{ background: #425c72; }}
+        """)
+
+
+class BackupContentsDialog(QDialog):
+    def __init__(
+        self,
+        title: str,
+        headers: list[str],
+        rows: list[list[str]],
+        thumbnails: dict[int, bytes] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{title} in Backup")
+        self.setObjectName("backupContentsDialog")
+        self.setMinimumSize(620, 320)
+
+        heading = QLabel(title)
+        heading.setObjectName("settingsAboutTitle")
+        summary = QLabel(f"{len(rows)} item(s) found in this backup.")
+        summary.setObjectName("settingsNote")
+
+        table = QTableWidget(len(rows), len(headers))
+        table.setObjectName("backupContentsTable")
+        table.setHorizontalHeaderLabels(headers)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(28)
+        table.setAlternatingRowColors(True)
+        header = table.horizontalHeader()
+        header.setStretchLastSection(False)
+        if thumbnails:
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            if len(headers) > 1:
+                header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            for column_index in range(2, len(headers)):
+                header.setSectionResizeMode(column_index, QHeaderView.ResizeMode.ResizeToContents)
+        else:
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            for column_index in range(1, len(headers)):
+                header.setSectionResizeMode(column_index, QHeaderView.ResizeMode.ResizeToContents)
+
+        thumbnails = thumbnails or {}
+        for row_index, values in enumerate(rows):
+            for column_index, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                if column_index == len(values) - 1 and column_index > 0:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                table.setItem(row_index, column_index, item)
+            image_data = thumbnails.get(row_index)
+            if image_data:
+                preview = QLabel()
+                preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                preview.setFixedSize(48, 60)
+                pixmap = QPixmap()
+                if pixmap.loadFromData(image_data):
+                    preview.setPixmap(pixmap.scaled(
+                        42,
+                        54,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    ))
+                else:
+                    preview.setText("—")
+                table.setCellWidget(row_index, 0, preview)
+                table.setRowHeight(row_index, 64)
+
+        empty_state = QLabel("No matching items are stored in this backup.")
+        empty_state.setObjectName("settingsNote")
+        empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_state.setVisible(not rows)
+        table.setVisible(bool(rows))
+
+        close_button = QPushButton("Close")
+        close_button.setFixedSize(86, 32)
+        close_button.clicked.connect(self.accept)
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        footer.addWidget(close_button)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+        layout.addWidget(heading)
+        layout.addWidget(summary)
+        layout.addWidget(table, 1)
+        layout.addWidget(empty_state, 1)
+        layout.addLayout(footer)
+        height = min(640, max(320, 184 + min(len(rows), 14) * 28))
+        self.resize(760, height)
+        self.setStyleSheet("""
+            #backupContentsDialog { background: #0b141d; color: #e5edf5; }
+            #backupContentsTable { background: #111d28; alternate-background-color: #14212e; border: 1px solid #2c3b4b; gridline-color: #253543; }
+            #backupContentsTable::item { padding: 4px 6px; }
+            QPushButton { background: #1a2937; border: 1px solid #34485a; border-radius: 5px; color: #e5edf5; padding: 4px 10px; }
+            QPushButton:hover { background: #243747; }
+        """)
+
+
+class ImportLibraryChoiceDialog(QDialog):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.choice: str | None = None
+        self.setObjectName("importLibraryChoiceDialog")
+        self.setWindowTitle("Import Backup")
+        app_icon = parent.windowIcon() if parent is not None else self.windowIcon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+        self.setFixedSize(410, 180)
+
+        heading = QLabel("Choose how to import this backup")
+        heading.setObjectName("importChoiceHeading")
+        description = QLabel(
+            "Merge adds backup data to your library.\n"
+            "Overwrite replaces your library and settings."
+        )
+        description.setObjectName("importChoiceDescription")
+        description.setWordWrap(True)
+
+        merge_button = QPushButton("Merge")
+        merge_button.setObjectName("importChoiceMerge")
+        merge_button.setFixedSize(82, 32)
+        merge_button.setDefault(True)
+        merge_button.clicked.connect(lambda: self.choose("merge"))
+        overwrite_button = QPushButton("Overwrite")
+        overwrite_button.setObjectName("importChoiceOverwrite")
+        overwrite_button.setFixedSize(96, 32)
+        overwrite_button.clicked.connect(lambda: self.choose("overwrite"))
+        cancel_button = QPushButton("Cancel")
+        cancel_button.setObjectName("importChoiceCancel")
+        cancel_button.setFixedSize(78, 32)
+        cancel_button.clicked.connect(self.reject)
+
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.setSpacing(8)
+        buttons.addStretch(1)
+        buttons.addWidget(merge_button)
+        buttons.addWidget(overwrite_button)
+        buttons.addWidget(cancel_button)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+        layout.addWidget(heading)
+        layout.addWidget(description, 1)
+        layout.addLayout(buttons)
+        self.setStyleSheet("""
+            #importLibraryChoiceDialog { background: #0d1725; color: #f4f7fb; }
+            #importChoiceHeading { color: #f6f8fb; font-size: 15px; font-weight: 650; }
+            #importChoiceDescription { color: #9aa8bb; font-size: 12px; }
+            #importChoiceMerge, #importChoiceOverwrite, #importChoiceCancel { border-radius: 5px; font-size: 12px; font-weight: 600; }
+            #importChoiceMerge { background: #169f7e; border: 1px solid #169f7e; color: #f8fffc; }
+            #importChoiceMerge:hover { background: #1caf8b; }
+            #importChoiceOverwrite { background: #392129; border: 1px solid #873c46; color: #f09a9f; }
+            #importChoiceOverwrite:hover { background: #4a2931; }
+            #importChoiceCancel { background: #1a2839; border: 1px solid #3a4b60; color: #e2e8f0; }
+            #importChoiceCancel:hover { background: #25364a; }
+        """)
+
+    def choose(self, choice: str) -> None:
+        self.choice = choice
+        self.accept()
+
+
 class PlaySessionsDialog(QDialog):
     def __init__(
         self,
@@ -463,11 +1111,11 @@ class PlaySessionsDialog(QDialog):
         title.setObjectName("settingsAboutTitle")
 
         has_game_column = game is None
-        table = QTableWidget(0, 5 if has_game_column else 4)
+        table = QTableWidget(0, 7 if has_game_column else 6)
         if has_game_column:
-            table.setHorizontalHeaderLabels(["Game", "Date", "Start", "End", "Duration"])
+            table.setHorizontalHeaderLabels(["Game", "Date", "Start", "End", "Duration", "Active", "Idle"])
         else:
-            table.setHorizontalHeaderLabels(["Date", "Start", "End", "Duration"])
+            table.setHorizontalHeaderLabels(["Date", "Start", "End", "Duration", "Active", "Idle"])
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.verticalHeader().setVisible(False)
@@ -490,6 +1138,13 @@ class PlaySessionsDialog(QDialog):
             table.setItem(row, column_offset + 1, QTableWidgetItem(format_session_datetime(started_at, "%I:%M %p")))
             table.setItem(row, column_offset + 2, QTableWidgetItem(format_session_datetime(ended_at, "%I:%M %p")))
             table.setItem(row, column_offset + 3, QTableWidgetItem(format_duration(duration)))
+            if session.get("activity_tracking") == "foreground":
+                active = format_duration(int(session.get("active_seconds", 0) or 0))
+                idle = format_duration(int(session.get("idle_seconds", 0) or 0))
+            else:
+                active = idle = "—"
+            table.setItem(row, column_offset + 4, QTableWidgetItem(active))
+            table.setItem(row, column_offset + 5, QTableWidgetItem(idle))
 
         table.resizeColumnsToContents()
 
@@ -1390,11 +2045,11 @@ class GameDetailsDialog(QDialog):
     def __init__(self, game: Game, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Game Details")
-        self.setMinimumSize(720, 440)
+        self.setMinimumSize(700, 560)
 
         cover_label = QLabel()
         cover_label.setObjectName("detailCover")
-        cover_label.setFixedSize(170, 230)
+        cover_label.setFixedSize(144, 197)
         cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         cover_label.setTextFormat(Qt.TextFormat.RichText)
         cover_label.setWordWrap(True)
@@ -1427,23 +2082,28 @@ class GameDetailsDialog(QDialog):
         subtitle.setObjectName("settingsNote")
         subtitle.setWordWrap(True)
 
-        header_description = QLabel(game.description or "No description yet.")
+        description = " ".join((game.description or "No description yet.").split())
+        self.header_description_full = description
+        header_description = QLabel(description)
+        self.header_description_label = header_description
         header_description.setObjectName("detailHeaderDescription")
-        header_description.setWordWrap(True)
+        header_description.setWordWrap(False)
+        header_description.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        header_description.setToolTip(game.description or "No description yet.")
 
         header_text = QVBoxLayout()
         header_text.setContentsMargins(0, 0, 0, 0)
-        header_text.setSpacing(8)
+        header_text.setSpacing(7)
         header_text.addWidget(title)
         header_text.addWidget(stars)
         header_text.addWidget(status_badge, 0, Qt.AlignmentFlag.AlignLeft)
         header_text.addWidget(subtitle)
         header_text.addWidget(header_description)
-        header_text.addStretch()
+        header_text.addStretch(1)
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(18)
+        header.setSpacing(20)
         header.addWidget(cover_label)
         header.addLayout(header_text, 1)
 
@@ -1453,27 +2113,14 @@ class GameDetailsDialog(QDialog):
         tabs.addTab(self.activity_tab(game), "Activity")
         tabs.addTab(self.notes_tab(game), "Notes")
 
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(14)
-        content_layout.addLayout(header)
-        content_layout.addWidget(tabs, 1)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidget(content)
-
         close_button = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close_button.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
-        layout.addWidget(scroll, 1)
+        layout.setContentsMargins(20, 16, 20, 14)
+        layout.setSpacing(10)
+        layout.addLayout(header)
+        layout.addWidget(tabs, 1)
         layout.addWidget(close_button)
         self.fit_to_screen()
 
@@ -1490,13 +2137,21 @@ class GameDetailsDialog(QDialog):
     def fit_to_screen(self) -> None:
         screen = self.screen() or QApplication.primaryScreen()
         if screen is None:
-            self.resize(860, 560)
+            self.resize(1000, 720)
             return
 
         available = screen.availableGeometry()
-        width = min(920, max(720, available.width() - 80))
-        height = min(640, max(440, available.height() - 80))
+        width = min(820, max(700, available.width() - 96))
+        height = min(720, max(560, available.height() - 48))
         self.resize(width, height)
+        description_width = max(240, width - 144 - 20 - 56)
+        self.header_description_label.setText(
+            QFontMetrics(self.header_description_label.font()).elidedText(
+                self.header_description_full,
+                Qt.TextElideMode.ElideRight,
+                description_width,
+            )
+        )
         self.move(available.center() - self.rect().center())
 
     def overview_tab(self, game: Game) -> QWidget:
@@ -1505,41 +2160,97 @@ class GameDetailsDialog(QDialog):
         last_played = format_session_datetime(game.last_played, "%Y-%m-%d %I:%M %p") or "Never"
         average_seconds = game.total_play_seconds // game.launch_count if game.launch_count else 0
 
-        form = QFormLayout()
-        form.addRow("Title", self.detail_value(game.title))
-        form.addRow("Developer", self.detail_value(game.developer or "-"))
-        form.addRow("Publisher", self.detail_value(game.publisher or "-"))
-        form.addRow("Release date", self.detail_value(game.release_date or "-"))
-        form.addRow("My Rating", self.detail_value(rating_stars_text(game.rating)))
-        form.addRow("Last played", self.detail_value(last_played))
-        form.addRow("Total playtime", self.detail_value(format_duration(game.total_play_seconds)))
-        form.addRow("Launches", self.detail_value(str(game.launch_count)))
-        form.addRow("Average session", self.detail_value(format_duration(average_seconds) if game.launch_count else "Never"))
-        form.addRow("Source", self.detail_value(game.source or "Local"))
+        sessions = list(game.play_sessions or [])
+        latest_session = max(
+            sessions,
+            key=lambda session: str(session.get("started_at", "")),
+            default={},
+        )
+        last_session = format_duration(int(latest_session.get("duration_seconds", 0))) if latest_session else "Never"
+        tracking_status = "Enabled"
+        playtime_status = "Active" if game.launch_count or game.total_play_seconds else "Not started"
 
-        executable_label = QLabel(game.executable or "Not set")
-        executable_label.setObjectName("detailValue")
-        executable_label.setWordWrap(True)
-        executable_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow("Executable", executable_label)
+        layout = QHBoxLayout(tab)
+        layout.setContentsMargins(14, 14, 14, 6)
+        layout.setSpacing(20)
 
-        save_folder_label = QLabel(game.save_folder or "Not set")
-        save_folder_label.setObjectName("detailValue")
-        save_folder_label.setWordWrap(True)
-        save_folder_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow("Save folder", save_folder_label)
+        def add_column(title: str, rows: list[tuple[str, str, bool]]) -> QWidget:
+            column = QWidget()
+            column_layout = QVBoxLayout(column)
+            column_layout.setContentsMargins(0, 0, 0, 0)
+            column_layout.setSpacing(10)
+            heading = QLabel(title)
+            heading.setObjectName("detailSectionTitle")
+            column_layout.addWidget(heading)
 
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(12)
-        layout.addLayout(form)
-        layout.addStretch()
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(14)
+            grid.setVerticalSpacing(9)
+            grid.setColumnMinimumWidth(0, 122)
+            grid.setColumnStretch(1, 1)
+            for row, (name, value, selectable) in enumerate(rows):
+                field = QLabel(name)
+                field.setObjectName("detailFieldLabel")
+                field.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+                value_label = self.detail_value(value)
+                value_label.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse if selectable else Qt.TextInteractionFlag.NoTextInteraction
+                )
+                grid.addWidget(field, row, 0)
+                grid.addWidget(value_label, row, 1)
+            column_layout.addLayout(grid)
+            column_layout.addStretch(1)
+            return column
+
+        left_rows = [
+            ("Title", game.title, False),
+            ("Developer", game.developer or "—", False),
+            ("Publisher", game.publisher or "—", False),
+            ("Release date", game.release_date or "—", False),
+            ("My Rating", rating_stars_text(game.rating), False),
+            ("Source", game.source or "Local", False),
+            ("Executable", game.executable or "Not set", True),
+            ("Save folder", game.save_folder or "Not set", True),
+        ]
+        right_rows = [
+            ("Last played", last_played, False),
+            ("Total playtime", format_duration(game.total_play_seconds), False),
+            (
+                "Active time (tracked)",
+                format_duration(game.active_play_seconds)
+                if any(session.get("activity_tracking") == "foreground" for session in sessions)
+                else "Not tracked",
+                False,
+            ),
+            (
+                "Idle time (tracked)",
+                format_duration(game.idle_play_seconds)
+                if any(session.get("activity_tracking") == "foreground" for session in sessions)
+                else "Not tracked",
+                False,
+            ),
+            ("Launches", str(game.launch_count), False),
+            ("Average session", format_duration(average_seconds) if game.launch_count else "Never", False),
+            ("Last session", last_session, False),
+            ("Session count", f"{len(sessions)} sessions", False),
+            ("Tracking status", tracking_status, False),
+            ("Playtime status", playtime_status, False),
+        ]
+        layout.addWidget(add_column("Game Information", left_rows), 1)
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.VLine)
+        divider.setFrameShadow(QFrame.Shadow.Plain)
+        divider.setObjectName("detailColumnDivider")
+        layout.addWidget(divider)
+        layout.addWidget(add_column("Tracking Data", right_rows), 1)
         return tab
 
     def detail_value(self, value: str) -> QLabel:
         label = QLabel(value)
         label.setObjectName("detailValue")
         label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         return label
 
     def activity_tab(self, game: Game) -> QWidget:
@@ -1548,9 +2259,9 @@ class GameDetailsDialog(QDialog):
         sessions = list(game.play_sessions or [])
         sessions.reverse()
 
-        table = QTableWidget(0, 4)
+        table = QTableWidget(0, 6)
         table.setObjectName("gameList")
-        table.setHorizontalHeaderLabels(["Date", "Start", "End", "Duration"])
+        table.setHorizontalHeaderLabels(["Date", "Start", "End", "Duration", "Active", "Idle"])
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.verticalHeader().setVisible(False)
@@ -1564,6 +2275,13 @@ class GameDetailsDialog(QDialog):
             table.setItem(row, 1, QTableWidgetItem(format_session_datetime(started_at, "%I:%M %p")))
             table.setItem(row, 2, QTableWidgetItem(format_session_datetime(ended_at, "%I:%M %p")))
             table.setItem(row, 3, QTableWidgetItem(format_duration(duration)))
+            if session.get("activity_tracking") == "foreground":
+                active = format_duration(int(session.get("active_seconds", 0) or 0))
+                idle = format_duration(int(session.get("idle_seconds", 0) or 0))
+            else:
+                active = idle = "—"
+            table.setItem(row, 4, QTableWidgetItem(active))
+            table.setItem(row, 5, QTableWidgetItem(idle))
         table.resizeColumnsToContents()
 
         layout = QVBoxLayout(tab)
@@ -1889,6 +2607,8 @@ class GameDialog(QDialog):
             track_restarts=self.track_restarts_checkbox.isChecked(),
             restart_grace_seconds=int(self.restart_grace_input.value()),
             total_play_seconds=self.original_game.total_play_seconds if self.original_game else 0,
+            active_play_seconds=self.original_game.active_play_seconds if self.original_game else 0,
+            idle_play_seconds=self.original_game.idle_play_seconds if self.original_game else 0,
             launch_count=self.original_game.launch_count if self.original_game else 0,
             play_sessions=self.original_game.play_sessions if self.original_game else [],
             developer=self.developer_input.text().strip(),
@@ -2040,10 +2760,13 @@ class GameDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
+    card_spacing_preview = Signal(int, int)
+
     def __init__(self, settings: dict, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("settingsDialog")
         self.setWindowTitle("Settings")
-        self.setMinimumSize(620, 420)
+        self.setFixedSize(430, 550)
         self.should_open_data_folder = False
         self.should_reload_library = False
         self.imported_backup = False
@@ -2070,12 +2793,18 @@ class SettingsDialog(QDialog):
         self.card_column_spacing_input.valueChanged.connect(
             lambda value: self.card_column_spacing_label.setText(f"{value} px")
         )
+        self.card_column_spacing_input.valueChanged.connect(self.preview_card_spacing)
+        self.card_column_spacing_input.sliderPressed.connect(self.begin_spacing_adjustment)
+        self.card_column_spacing_input.sliderReleased.connect(self.end_spacing_adjustment)
 
         self.card_row_spacing_input = self.slider(0, 100, int(settings.get("card_row_spacing", 34)))
         self.card_row_spacing_label = self.slider_value_label(self.card_row_spacing_input)
         self.card_row_spacing_input.valueChanged.connect(
             lambda value: self.card_row_spacing_label.setText(f"{value} px")
         )
+        self.card_row_spacing_input.valueChanged.connect(self.preview_card_spacing)
+        self.card_row_spacing_input.sliderPressed.connect(self.begin_spacing_adjustment)
+        self.card_row_spacing_input.sliderReleased.connect(self.end_spacing_adjustment)
 
         self.show_card_titles_checkbox = QCheckBox("Show game title under each card")
         self.show_card_titles_checkbox.setChecked(settings.get("show_card_titles", True))
@@ -2085,18 +2814,23 @@ class SettingsDialog(QDialog):
         self.show_playtime_rating_checkbox.setChecked(settings.get("show_playtime_rating", True))
         self.show_cover_border_checkbox = QCheckBox("Show cover border")
         self.show_cover_border_checkbox.setChecked(settings.get("show_cover_border", True))
+        self.rounded_card_corners_checkbox = QCheckBox("Use rounded card corners")
+        self.rounded_card_corners_checkbox.setChecked(settings.get("rounded_card_corners", True))
         self.smooth_scrolling_checkbox = QCheckBox("Smooth scrolling")
         self.smooth_scrolling_checkbox.setChecked(settings.get("smooth_scrolling", False))
         self.show_animations_checkbox = QCheckBox("Animate card and button hover effects")
         self.show_animations_checkbox.setChecked(settings.get("show_animations", True))
+        self.animate_activity_log_checkbox = QCheckBox("Slide activity messages in and out")
+        self.animate_activity_log_checkbox.setChecked(settings.get("animate_activity_log", True))
         self.card_hover_scale_checkbox = QCheckBox("Enlarge game cards on hover")
         self.card_hover_scale_checkbox.setChecked(settings.get("show_card_hover_scale", True))
+        self.card_hover_outline_checkbox = QCheckBox("Show green outline on hover")
+        self.card_hover_outline_checkbox.setChecked(settings.get("show_card_hover_outline", True))
         self.category_sort_combo = QComboBox()
         self.category_sort_combo.addItems(["Alphabetical A-Z", "Alphabetical Z-A", "Most Games"])
         self.category_sort_combo.setCurrentText(settings.get("category_sort_mode", "Alphabetical A-Z"))
 
         tabs = QTabWidget()
-        tabs.addTab(self.build_library_tab(), "Library")
         tabs.addTab(self.build_appearance_tab(), "Appearance")
         tabs.addTab(self.build_about_tab(), "About")
 
@@ -2105,24 +2839,58 @@ class SettingsDialog(QDialog):
         )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
+        save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
+        cancel_button = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        save_button.setObjectName("settingsSaveButton")
+        cancel_button.setObjectName("settingsCancelButton")
+        save_button.setFixedSize(70, 30)
+        cancel_button.setFixedSize(70, 30)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(7)
         layout.addWidget(tabs)
         layout.addWidget(buttons)
+        self.setStyleSheet(self.settings_stylesheet(settings))
+
+    def settings_stylesheet(self, settings: dict) -> str:
+        theme = theme_tokens(settings)
+        accent = accent_tokens(settings)
+        return f"""
+            #settingsDialog {{ background: {theme['app_bg']}; color: {theme['text']}; }}
+            QTabWidget::pane {{ border: none; border-top: 1px solid {theme['border']}; }}
+            QTabBar::tab {{ color: {theme['text_meta']}; background: transparent; padding: 7px 12px; border: none; }}
+            QTabBar::tab:selected {{ color: {accent['main']}; border-bottom: 2px solid {accent['main']}; }}
+            QScrollArea#settingsAppearanceScroll {{ background: transparent; border: none; }}
+            QScrollArea#settingsAppearanceScroll QWidget {{ background: transparent; }}
+            QFrame#settingsSectionCard {{ background: {theme['panel_bg']}; border: 1px solid {theme['border']}; border-radius: 6px; }}
+            QLabel#settingsSectionTitle {{ color: {theme['text']}; font-size: 12px; font-weight: 650; }}
+            QLabel#settingsFormLabel {{ color: {theme['text_meta']}; font-size: 10px; }}
+            QLabel#settingsNote {{ color: {theme['text_muted']}; font-size: 10px; }}
+            QLabel#settingsValueBadge {{ color: {theme['text_meta']}; background: {theme['control_bg']}; border-radius: 8px; padding: 2px 5px; font-size: 9px; }}
+            QComboBox {{ color: {theme['text']}; background: {theme['control_bg']}; border: 1px solid {theme['border']}; border-radius: 4px; padding: 3px 7px; min-height: 20px; font-size: 10px; }}
+            QComboBox QAbstractItemView {{ color: {theme['text']}; background: {theme['panel_bg']}; selection-background-color: {accent['main']}; }}
+            QCheckBox {{ color: {theme['text']}; spacing: 6px; font-size: 10px; }}
+            QCheckBox::indicator {{ width: 12px; height: 12px; }}
+            QCheckBox::indicator:checked {{ background: {accent['main']}; border: 1px solid {accent['main']}; border-radius: 2px; }}
+            QSlider::groove:horizontal {{ height: 4px; background: {theme['gridline']}; border-radius: 2px; }}
+            QSlider::sub-page:horizontal {{ background: {accent['main']}; border-radius: 2px; }}
+            QSlider::handle:horizontal {{ width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; background: {accent['main']}; }}
+            QPushButton#settingsCancelButton {{ color: {theme['text']}; background: {theme['control_bg']}; border: 1px solid {theme['border']}; border-radius: 5px; }}
+            QPushButton#settingsSaveButton {{ color: #ffffff; background: {accent['main']}; border: none; border-radius: 5px; font-weight: 650; }}
+        """
 
     def slider(self, minimum: int, maximum: int, value: int) -> QSlider:
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setRange(minimum, maximum)
         slider.setValue(max(minimum, min(maximum, value)))
-        slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        slider.setTickInterval(max(1, (maximum - minimum) // 4))
+        slider.setTickPosition(QSlider.TickPosition.NoTicks)
         return slider
 
     def slider_value_label(self, slider: QSlider) -> QLabel:
         label = QLabel(f"{slider.value()} px")
-        label.setObjectName("settingsNote")
-        label.setFixedWidth(48)
+        label.setObjectName("settingsValueBadge")
+        label.setFixedWidth(42)
         label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return label
 
@@ -2130,64 +2898,112 @@ class SettingsDialog(QDialog):
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
         layout.addWidget(slider, 1)
         layout.addWidget(value_label)
         return row
 
-    def build_library_tab(self) -> QWidget:
-        tab = QWidget()
-
-        form = QFormLayout()
-        form.addRow("Category sort", self.category_sort_combo)
-        note = QLabel("Backup, import, and data folder tools are available in Tools > Backup & Restore.")
-        note.setWordWrap(True)
-        note.setObjectName("settingsNote")
-
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(14)
-        layout.addLayout(form)
-        layout.addWidget(note)
-        layout.addStretch()
-
-        return tab
-
     def build_appearance_tab(self) -> QWidget:
         tab = QWidget()
+        scroll = QScrollArea()
+        scroll.setObjectName("settingsAppearanceScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(6, 8, 6, 6)
+        content_layout.setSpacing(6)
 
-        form = QFormLayout()
-        form.addRow("Theme", self.theme_combo)
-        form.addRow("Accent color", self.accent_combo)
-        form.addRow("Window mode", self.window_mode_combo)
-        form.addRow("Cover size", self.cover_size_combo)
-        form.addRow(
-            "Card column spacing",
+        interface_card, interface_layout = self.section_card("Interface & Display")
+        interface_form = self.settings_form()
+        for label, control in (
+            ("Theme", self.theme_combo),
+            ("Accent Color", self.accent_combo),
+            ("Window Mode", self.window_mode_combo),
+            ("Cover Size", self.cover_size_combo),
+            ("Category Sort", self.category_sort_combo),
+        ):
+            interface_form.addRow(self.form_label(label), control)
+        interface_layout.addLayout(interface_form)
+        content_layout.addWidget(interface_card)
+
+        spacing_card, spacing_layout = self.section_card("Grid Spacing")
+        spacing_form = self.settings_form()
+        spacing_form.addRow(
+            self.form_label("Card column spacing"),
             self.slider_row(self.card_column_spacing_input, self.card_column_spacing_label),
         )
-        form.addRow(
-            "Card row spacing",
+        spacing_form.addRow(
+            self.form_label("Card row spacing"),
             self.slider_row(self.card_row_spacing_input, self.card_row_spacing_label),
         )
-        form.addRow("Card titles", self.show_card_titles_checkbox)
-        form.addRow("Card ratings", self.show_card_ratings_checkbox)
-        form.addRow("Cover border", self.show_cover_border_checkbox)
-        form.addRow("Playtime rating", self.show_playtime_rating_checkbox)
-        form.addRow("Scrolling", self.smooth_scrolling_checkbox)
-        form.addRow("Animations", self.show_animations_checkbox)
-        form.addRow("Card hover size", self.card_hover_scale_checkbox)
+        spacing_layout.addLayout(spacing_form)
+        content_layout.addWidget(spacing_card)
+
+        options_card, options_layout = self.section_card("Card Options")
+        options_form = self.settings_form()
+        for label, checkbox in (
+            ("Card titles", self.show_card_titles_checkbox),
+            ("Card ratings", self.show_card_ratings_checkbox),
+            ("Cover border", self.show_cover_border_checkbox),
+            ("Card corners", self.rounded_card_corners_checkbox),
+            ("Playtime rating", self.show_playtime_rating_checkbox),
+        ):
+            options_form.addRow(self.form_label(label), checkbox)
+        options_layout.addLayout(options_form)
+        content_layout.addWidget(options_card)
+
+        behavior_card, behavior_layout = self.section_card("Behavior & Animation")
+        behavior_form = self.settings_form()
+        for label, checkbox in (
+            ("Scrolling", self.smooth_scrolling_checkbox),
+            ("Animations", self.show_animations_checkbox),
+            ("Activity log", self.animate_activity_log_checkbox),
+            ("Card hover size", self.card_hover_scale_checkbox),
+            ("Card hover outline", self.card_hover_outline_checkbox),
+        ):
+            behavior_form.addRow(self.form_label(label), checkbox)
+        behavior_layout.addLayout(behavior_form)
+        content_layout.addWidget(behavior_card)
+
         note = QLabel("Appearance values are saved and applied when you press Save.")
         note.setWordWrap(True)
         note.setObjectName("settingsNote")
+        content_layout.addWidget(note)
+        content_layout.addStretch(1)
+        scroll.setWidget(content)
 
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(14)
-        layout.addLayout(form)
-        layout.addWidget(note)
-        layout.addStretch()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(scroll)
 
         return tab
+
+    def section_card(self, title: str) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("settingsSectionCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(4)
+        heading = QLabel(title)
+        heading.setObjectName("settingsSectionTitle")
+        layout.addWidget(heading)
+        return card, layout
+
+    def settings_form(self) -> QFormLayout:
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(3)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        return form
+
+    def form_label(self, text: str) -> QLabel:
+        label = QLabel(text)
+        label.setObjectName("settingsFormLabel")
+        return label
 
     def build_about_tab(self) -> QWidget:
         tab = QWidget()
@@ -2220,6 +3036,18 @@ class SettingsDialog(QDialog):
 
         return tab
 
+    def preview_card_spacing(self, _value: int = 0) -> None:
+        self.card_spacing_preview.emit(
+            self.card_column_spacing_input.value(),
+            self.card_row_spacing_input.value(),
+        )
+
+    def begin_spacing_adjustment(self) -> None:
+        self.setWindowOpacity(0.72)
+
+    def end_spacing_adjustment(self) -> None:
+        self.setWindowOpacity(1.0)
+
     def settings(self) -> dict:
         return self.original_settings | {
             "theme": self.theme_combo.currentText(),
@@ -2230,11 +3058,14 @@ class SettingsDialog(QDialog):
             "card_row_spacing": self.card_row_spacing_input.value(),
             "show_card_titles": self.show_card_titles_checkbox.isChecked(),
             "show_card_ratings": self.show_card_ratings_checkbox.isChecked(),
+            "rounded_card_corners": self.rounded_card_corners_checkbox.isChecked(),
             "show_playtime_rating": self.show_playtime_rating_checkbox.isChecked(),
             "show_cover_border": self.show_cover_border_checkbox.isChecked(),
             "card_border_thickness": 0,
             "smooth_scrolling": self.smooth_scrolling_checkbox.isChecked(),
             "show_animations": self.show_animations_checkbox.isChecked(),
+            "animate_activity_log": self.animate_activity_log_checkbox.isChecked(),
             "show_card_hover_scale": self.card_hover_scale_checkbox.isChecked(),
+            "show_card_hover_outline": self.card_hover_outline_checkbox.isChecked(),
             "category_sort_mode": self.category_sort_combo.currentText(),
         }

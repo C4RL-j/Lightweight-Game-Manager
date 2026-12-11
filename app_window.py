@@ -1,4 +1,7 @@
 import ctypes
+import csv
+import json
+import re
 import shlex
 import subprocess
 import sys
@@ -11,13 +14,14 @@ from pathlib import Path
 
 from ctypes import wintypes
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPixmap, QTransform
+from PySide6.QtCore import QEvent, QEasingCurve, QDate, QPoint, QRect, QPropertyAnimation, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDateEdit,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -48,12 +52,14 @@ from dialogs import (
     EditNotesDialog,
     GameDialog,
     GameDetailsDialog,
+    ImportLibraryChoiceDialog,
     ManualPlaytimeDialog,
     MostPlayedChartDialog,
     PlaySessionsDialog,
     SessionDetailsDialog,
     SettingsDialog,
     StatusGamesDialog,
+    ValidateBackupDialog,
     game_icon_or_question,
 )
 from models import (
@@ -183,6 +189,95 @@ def color_dot_icon(color: str, size: int = 12) -> QIcon:
     return QIcon(pixmap)
 
 
+def library_toolbar_icon(kind: str, size: int = 20, color: str = "#cbd5e1") -> QIcon:
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    if kind == "search":
+        painter.setPen(QPen(QColor(color), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(3, 3, 10, 10)
+        painter.drawLine(12, 12, 18, 18)
+    elif kind == "grid":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        cell = max(4, round(size * 0.31))
+        gap = max(2, round(size * 0.10))
+        origin = max(1, (size - (cell * 2 + gap)) // 2)
+        for x, y in ((origin, origin), (origin + cell + gap, origin),
+                     (origin, origin + cell + gap), (origin + cell + gap, origin + cell + gap)):
+            painter.drawRoundedRect(x, y, cell, cell, 1.2, 1.2)
+    else:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        dot = max(2, round(size * 0.18))
+        line_height = max(2, round(size * 0.14))
+        start_y = max(1, (size - (line_height * 3 + max(2, round(size * 0.12)) * 2)) // 2)
+        gap = max(2, round(size * 0.12))
+        for row in range(3):
+            y = start_y + row * (line_height + gap)
+            painter.drawEllipse(2, y, dot, dot)
+            painter.drawRoundedRect(2 + dot + gap, y + (dot - line_height) // 2,
+                                    size - (2 + dot + gap) - 2, line_height, 1, 1)
+
+    painter.end()
+    return QIcon(pixmap)
+
+
+class SortMenu(QMenu):
+    reverseRequested = Signal(str)
+    selectRequested = Signal(str)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            action = self.actionAt(event.pos())
+            criterion = action.data() if action is not None else None
+            if criterion:
+                if action.isChecked():
+                    self.reverseRequested.emit(str(criterion))
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            action = self.actionAt(event.pos())
+            criterion = action.data() if action is not None else None
+            if criterion:
+                self.selectRequested.emit(str(criterion))
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+
+class SortControlButton(QPushButton):
+    rightClicked = Signal()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            self.rightClicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class ActivityLogArea(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(18)
+        self.label = QLabel("", self)
+        self.label.setGeometry(0, 0, 0, 18)
+
+    def resizeEvent(self, event) -> None:
+        self.label.setGeometry(0, self.label.y(), self.width(), self.height())
+        super().resizeEvent(event)
+
+
 def category_color(category: str) -> str:
     if category == "Uncategorized":
         return UNCATEGORIZED_CATEGORY_COLOR
@@ -200,7 +295,8 @@ def sorted_categories_with_uncategorized_last(categories: set[str]) -> list[str]
 
 
 class MainWindow(QMainWindow):
-    play_session_finished = Signal(object, str, str, int)
+    play_session_finished = Signal(object, str, str, int, int, int)
+    play_session_activity_changed = Signal(object, bool, int, int)
 
     def __init__(self) -> None:
         super().__init__()
@@ -214,7 +310,15 @@ class MainWindow(QMainWindow):
         self.active_library_filter = "all"
         self.active_category: str | None = None
         self.search_text = ""
-        self.sort_mode = "Name (A-Z)"
+        self.sort_mode = "Name"
+        self.sort_directions = {
+            "Last Played": True,
+            "Name": False,
+            "Recently Added": True,
+            "Most Played": True,
+            "Launch Count": True,
+            "My Rating": True,
+        }
         self.all_games_count = QLabel(str(len(self.games)))
         self.favorite_games_count = QLabel(str(self.favorite_count()))
         self.recent_games_count = QLabel(str(self.recently_played_count()))
@@ -225,12 +329,15 @@ class MainWindow(QMainWindow):
         self.filter_rows: dict[str, QFrame] = {}
         self.category_layout: QVBoxLayout | None = None
         self.search_input: QLineEdit | None = None
-        self.sort_combo: QComboBox | None = None
+        self.sort_combo: SortControlButton | None = None
+        self.sort_menu: SortMenu | None = None
+        self.sort_actions: dict[str, QAction] = {}
         self.library_toolbar: QWidget | None = None
         self.game_grid: GameGrid | None = None
         self.game_list: GameList | None = None
         self.content_stack: QStackedWidget | None = None
         self.view_stack: QStackedWidget | None = None
+        self.main_header_container: QWidget | None = None
         self.main_header_title: QLabel | None = None
         self.main_header_subtitle: QLabel | None = None
         self.playtime_total_label: QLabel | None = None
@@ -256,8 +363,10 @@ class MainWindow(QMainWindow):
         self.playtime_stars_label: QLabel | None = None
         self.playtime_meta_label: QLabel | None = None
         self.playtime_line_chart: LineChart | None = None
-        self.playtime_line_context_label: QLabel | None = None
-        self.playtime_line_mode_value = "Monthly"
+        self.playtime_line_mode_value = "Daily"
+        self.playtime_line_year_value = "year"
+        self.playtime_line_custom_range: tuple[datetime, datetime] | None = None
+        self.playtime_line_custom_active = False
         self.playtime_line_monthly_button: QPushButton | None = None
         self.playtime_line_daily_button: QPushButton | None = None
         self.playtime_line_month_combo: QComboBox | None = None
@@ -271,12 +380,10 @@ class MainWindow(QMainWindow):
         self.playtime_heatmap_period_label: QLabel | None = None
         self.playtime_heatmap_selected_week: datetime | None = None
         self.playtime_heatmap_selected_month: datetime | None = None
-        self.playtime_notes_label: QLabel | None = None
+        self.playtime_tracking_state_labels: dict[str, dict[str, QLabel]] = {}
+        self.playtime_tracking_card: QFrame | None = None
         self.active_tracking_games: dict[int, Game] = {}
-        self.tracking_status: QFrame | None = None
-        self.tracking_dot_label: QLabel | None = None
-        self.tracking_icon_label: QLabel | None = None
-        self.tracking_text_label: QLabel | None = None
+        self.playtime_tracking_live: dict[int, dict[str, object]] = {}
         self.tray_icon: QSystemTrayIcon | None = None
         self.auto_hidden_for_tracking = False
         self.force_quit_requested = False
@@ -289,6 +396,7 @@ class MainWindow(QMainWindow):
         self.statistics_playtime_over_time_chart: LineChart | None = None
         self.statistics_category_chart: DonutChart | None = None
         self.statistics_status_chart: DonutChart | None = None
+        self.statistics_status_total_label: QLabel | None = None
         self.statistics_weekly_heatmap: WeeklyActivityHeatmap | None = None
         self.statistics_monthly_heatmap: MonthlyActivityHeatmap | None = None
         self.statistics_activity_stack: QStackedWidget | None = None
@@ -311,6 +419,7 @@ class MainWindow(QMainWindow):
         self.backup_last_at_label: QLabel | None = None
         self.backup_last_size_label: QLabel | None = None
         self.backup_health_label: QLabel | None = None
+        self.backup_integrity_label: QLabel | None = None
         self.backup_health_icon_label: QLabel | None = None
         self.backup_library_path_label: QLabel | None = None
         self.backup_archive_path_label: QLabel | None = None
@@ -341,12 +450,16 @@ class MainWindow(QMainWindow):
         self.grid_button: QPushButton | None = None
         self.list_button: QPushButton | None = None
         self.fullscreen_exit_button: QPushButton | None = None
-        self.favorite_button: QPushButton | None = None
-        self.details_button: QPushButton | None = None
+        self.recent_activity_label: QLabel | None = None
+        self.activity_log_animation_enabled = bool(self.settings.get("animate_activity_log", True))
+        self.activity_log_animation: QPropertyAnimation | None = None
+        self.activity_log_animation_generation = 0
+        self.activity_log_visible = False
+        self.activity_log_dismissing = False
+        self.recent_activity_timer = QTimer(self)
+        self.recent_activity_timer.setSingleShot(True)
+        self.recent_activity_timer.timeout.connect(self.hide_recent_activity)
         self._game_details_dialog_open = False
-        self.edit_button: QPushButton | None = None
-        self.locate_exe_button: QPushButton | None = None
-        self.remove_button: QPushButton | None = None
         self.launch_button: QPushButton | None = None
 
         self.setWindowTitle("Lightweight Game Manager")
@@ -355,6 +468,7 @@ class MainWindow(QMainWindow):
         self.resize(1180, 760)
         self.setMinimumSize(960, 620)
         self.play_session_finished.connect(self.finish_play_session)
+        self.play_session_activity_changed.connect(self.update_playtime_tracking_state)
 
         root = QWidget()
         main_layout = QHBoxLayout(root)
@@ -482,9 +596,30 @@ class MainWindow(QMainWindow):
         icon_path = resource_path(f"assets/sidebar ico/{filename}")
         return QIcon(str(icon_path)) if icon_path.exists() else QIcon()
 
-    def favorite_state_icon(self, favorite: bool) -> QIcon:
-        icon = self.sidebar_icon("unfavorite.png" if favorite else "favorites.png")
-        return icon if not icon.isNull() else build_heart_icon()
+    def page_title_icon(self, filename: str, *, sidebar: bool = True) -> QLabel:
+        label = QLabel()
+        label.setObjectName("toolPageTitleIcon")
+        label.setFixedSize(26, 26)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon = self.sidebar_icon(filename) if sidebar else QIcon(str(resource_path(filename)))
+        if not icon.isNull():
+            label.setPixmap(icon.pixmap(24, 24))
+        return label
+
+    def fixed_header_scroll_page(self, header_layout: QHBoxLayout, scroll_area: QWidget, name: str) -> QWidget:
+        page = QWidget()
+        page.setObjectName(name)
+        header = QWidget()
+        header.setObjectName("toolPageHeader")
+        header_layout.setContentsMargins(14, 4, 14, 8)
+        header.setLayout(header_layout)
+
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(header)
+        layout.addWidget(scroll_area, 1)
+        return page
 
     def nav_button(
         self,
@@ -546,49 +681,83 @@ class MainWindow(QMainWindow):
     def build_content(self) -> QWidget:
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(26, 24, 26, 20)
+        layout.setContentsMargins(26, 6, 26, 20)
         layout.setSpacing(18)
+
+        activity_header = ActivityLogArea()
+        self.recent_activity_label = activity_header.label
+        self.recent_activity_label.setObjectName("recentActivityLog")
+        self.recent_activity_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.recent_activity_label.setTextFormat(Qt.TextFormat.RichText)
+        page_area = QWidget()
+        page_area_layout = QVBoxLayout(page_area)
+        page_area_layout.setContentsMargins(0, 0, 0, 0)
+        page_area_layout.setSpacing(4)
+        page_area_layout.addWidget(activity_header)
 
         toolbar_container = QWidget()
         toolbar = QHBoxLayout(toolbar_container)
         toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(8)
         search = QLineEdit()
         search.setPlaceholderText("Search games...")
         search.setMinimumWidth(220)
-        search.setMaximumWidth(360)
+        search.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         search.setObjectName("search")
         search.textChanged.connect(self.set_search_text)
-        search.addAction(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView),
-            QLineEdit.ActionPosition.LeadingPosition,
-        )
+        search.addAction(library_toolbar_icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search_input = search
 
-        grid_button = HoverButton("Grid View")
-        grid_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogListView))
+        grid_button = HoverButton("")
+        grid_button.setIcon(library_toolbar_icon("grid", 18, accent_tokens(self.settings)["dark"]))
+        grid_button.setIconSize(QSize(18, 18))
+        grid_button.setFixedSize(38, 38)
+        grid_button.setToolTip("Grid View")
+        grid_button.setAccessibleName("Grid View")
         grid_button.setObjectName("toolbarActive")
         grid_button.clicked.connect(lambda: self.set_view_mode("grid"))
-        list_button = HoverButton("List View")
-        list_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView))
+        list_button = HoverButton("")
+        list_button.setIcon(library_toolbar_icon("list", 18, theme_tokens(self.settings)["text_muted"]))
+        list_button.setIconSize(QSize(18, 18))
+        list_button.setFixedSize(38, 38)
+        list_button.setToolTip("List View")
+        list_button.setAccessibleName("List View")
+        list_button.setObjectName("toolbarViewToggle")
         list_button.clicked.connect(lambda: self.set_view_mode("list"))
         self.grid_button = grid_button
         self.list_button = list_button
-        sort = QComboBox()
-        sort.addItems(
-            [
-                "Name (A-Z)",
-                "Name (Z-A)",
-                "Recently Added",
-                "Last Played",
-                "Most Played",
-                "Launch Count",
-                "My Rating (High-Low)",
-                "My Rating (Low-High)",
-            ]
-        )
-        sort.setFixedWidth(160)
-        sort.currentTextChanged.connect(self.set_sort_mode)
+        sort = SortControlButton()
+        sort.setObjectName("librarySortButton")
+        sort.setFixedSize(206, 40)
+        sort.setCheckable(True)
+        sort.setToolTip("Left-click to choose a sort option. Right-click to reverse the order.")
+        sort.setAccessibleName("Sort games")
+        sort.clicked.connect(self.show_sort_menu)
+        sort.rightClicked.connect(lambda: self.toggle_sort_direction())
         self.sort_combo = sort
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        sort_menu = SortMenu(self)
+        sort_menu.setObjectName("librarySortMenu")
+        self.sort_menu = sort_menu
+        sort_menu.aboutToShow.connect(lambda: sort.setChecked(True))
+        sort_menu.aboutToHide.connect(lambda: sort.setChecked(False))
+        sort_menu.aboutToHide.connect(self.update_sort_control)
+        for criterion in ("Last Played", "Name", "Recently Added", "Most Played", "Launch Count", "My Rating"):
+            action = QAction(sort_menu)
+            action.setCheckable(True)
+            action.setData(criterion)
+            action.triggered.connect(lambda checked=False, selected=criterion: self.set_sort_mode(selected))
+            sort_menu.addAction(action)
+            self.sort_actions[criterion] = action
+        sort_menu.addSeparator()
+        tip = QAction("Tip: Right-click to reverse", sort_menu)
+        tip.setEnabled(False)
+        sort_menu.addAction(tip)
+        sort_menu.reverseRequested.connect(self.toggle_sort_direction)
+        sort_menu.selectRequested.connect(self.set_sort_mode)
+        self.update_sort_control()
         fullscreen_exit = HoverButton("Exit Fullscreen")
         fullscreen_exit.setObjectName("fullscreenExitButton")
         fullscreen_exit.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarNormalButton))
@@ -598,13 +767,11 @@ class MainWindow(QMainWindow):
         self.fullscreen_exit_button = fullscreen_exit
 
         toolbar.addWidget(search)
-        toolbar.addStretch()
         toolbar.addWidget(grid_button)
         toolbar.addWidget(list_button)
         toolbar.addWidget(sort)
         toolbar.addWidget(fullscreen_exit)
         self.library_toolbar = toolbar_container
-        layout.addWidget(toolbar_container)
 
         self.main_header_icon = QLabel()
         self.main_header_icon.setObjectName("mainHeaderIcon")
@@ -626,7 +793,10 @@ class MainWindow(QMainWindow):
         title_row.addStretch()
         header.addLayout(title_row)
         header.addWidget(self.main_header_subtitle)
-        layout.addLayout(header)
+        self.main_header_container = QWidget()
+        self.main_header_container.setLayout(header)
+        page_area_layout.addWidget(toolbar_container)
+        page_area_layout.addWidget(self.main_header_container)
 
         scroll = GameGridScrollArea()
         scroll.setMinimumSize(0, 220)
@@ -655,7 +825,8 @@ class MainWindow(QMainWindow):
         self.content_stack.addWidget(self.build_playtime_page())
         self.content_stack.addWidget(self.build_statistics_page())
         self.content_stack.addWidget(self.build_backup_page())
-        layout.addWidget(self.content_stack, 1)
+        page_area_layout.addWidget(self.content_stack, 1)
+        layout.addWidget(page_area, 1)
         self.update_empty_state(self.filtered_games())
 
         self.details_panel = self.build_details_panel()
@@ -682,22 +853,6 @@ class MainWindow(QMainWindow):
 
         return content
 
-    def details_action_button(
-        self,
-        icon: QStyle.StandardPixmap | QIcon,
-        tooltip: str,
-        callback,
-    ) -> QPushButton:
-        button = QPushButton()
-        button.setObjectName("detailsActionButton")
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setToolTip(tooltip)
-        button.setIcon(icon if isinstance(icon, QIcon) else self.style().standardIcon(icon))
-        button.setIconSize(QSize(16, 16))
-        button.setEnabled(False)
-        button.clicked.connect(callback)
-        return button
-
     def build_details_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("detailsPanel")
@@ -709,37 +864,12 @@ class MainWindow(QMainWindow):
         self.details_collapse_button.setToolTip("Hide quick stats")
         self.details_collapse_button.clicked.connect(self.toggle_details_panel)
 
-        self.favorite_button = self.details_action_button(
-            self.favorite_state_icon(False),
-            "Add favorite",
-            self.toggle_selected_favorite,
-        )
-        self.details_button = self.details_action_button(
-            QStyle.StandardPixmap.SP_FileDialogInfoView,
-            "View details",
-            self.open_selected_game_details,
-        )
-        self.edit_button = self.details_action_button(
-            QStyle.StandardPixmap.SP_FileDialogDetailedView,
-            "Edit game",
-            self.edit_selected_game,
-        )
-        self.locate_exe_button = self.details_action_button(
-            QStyle.StandardPixmap.SP_FileDialogContentsView,
-            "Locate executable",
-            self.locate_selected_game_executable,
-        )
-        self.remove_button = self.details_action_button(
-            QStyle.StandardPixmap.SP_TrashIcon,
-            "Remove game",
-            self.remove_selected_game,
-        )
-
         self.details_title_label = QLabel("No game selected")
         self.details_title_label.setObjectName("detailsTitle")
         self.details_category_label = QLabel("Category: -")
         self.details_category_label.setObjectName("detailsMeta")
-        self.details_status_label = StatusBadgeLabel()
+        self.details_status_label = QLabel("Status: -")
+        self.details_status_label.setObjectName("detailsMeta")
         self.details_rating_label = QLabel("My Rating: -")
         self.details_rating_label.setObjectName("detailsRating")
         self.details_favorite_label = QLabel("Favorite: -")
@@ -764,38 +894,42 @@ class MainWindow(QMainWindow):
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(8)
         top_row.addWidget(self.details_title_label, 1)
-        top_row.addWidget(self.favorite_button)
-        top_row.addWidget(self.details_button)
-        top_row.addWidget(self.edit_button)
-        top_row.addWidget(self.locate_exe_button)
-        top_row.addWidget(self.remove_button)
         top_row.addWidget(self.details_collapse_button)
-
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(18)
-        meta_row.addWidget(self.details_category_label)
-        meta_row.addWidget(self.details_favorite_label)
-        meta_row.addWidget(self.details_last_played_label)
-        meta_row.addStretch()
 
         stats_row = QHBoxLayout()
         stats_row.setContentsMargins(0, 0, 0, 0)
-        stats_row.setSpacing(18)
-        stats_row.addWidget(self.details_status_label)
-        stats_row.addWidget(self.details_rating_label)
-        stats_row.addWidget(self.details_playtime_label)
-        stats_row.addWidget(self.details_launches_label)
-        stats_row.addWidget(self.details_average_label)
-        stats_row.addStretch()
+        stats_row.setSpacing(40)
+
+        game_group = QVBoxLayout()
+        game_group.setContentsMargins(0, 0, 0, 0)
+        game_group.setSpacing(3)
+        game_group.addWidget(self.details_status_label)
+        game_group.addWidget(self.details_category_label)
+
+        playtime_group = QVBoxLayout()
+        playtime_group.setContentsMargins(0, 0, 0, 0)
+        playtime_group.setSpacing(3)
+        playtime_group.addWidget(self.details_playtime_label)
+        playtime_group.addWidget(self.details_average_label)
+
+        games_group = QVBoxLayout()
+        games_group.setContentsMargins(0, 0, 0, 0)
+        games_group.setSpacing(3)
+        games_group.addWidget(self.details_launches_label)
+        games_group.addWidget(self.details_rating_label)
+
+        self.details_launches_label.setText("Games played: -")
+        self.details_average_label.setText("Average: -")
+        stats_row.addLayout(game_group)
+        stats_row.addLayout(playtime_group)
+        stats_row.addLayout(games_group)
+        stats_row.addStretch(1)
 
         self.details_content_widget = QWidget()
         content_layout = QVBoxLayout(self.details_content_widget)
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(4)
-        content_layout.addLayout(meta_row)
         content_layout.addLayout(stats_row)
-        content_layout.addWidget(self.details_path_label)
 
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(16, 8, 16, 8)
@@ -830,6 +964,9 @@ class MainWindow(QMainWindow):
 
         title = QLabel("Playtime Tracking")
         title.setObjectName("emptyTitle")
+        title_icon = self.page_title_icon("playtime tracking.png")
+        subtitle = QLabel("Review playtime, session history, and activity for each game.")
+        subtitle.setObjectName("emptyDescription")
 
         self.playtime_game_combo = QComboBox()
         self.playtime_game_combo.setMinimumWidth(220)
@@ -838,54 +975,61 @@ class MainWindow(QMainWindow):
         refresh_button = HoverButton("Refresh")
         refresh_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
         refresh_button.clicked.connect(
-            lambda: self.animate_refresh_button(refresh_button, self.refresh_playtime_page)
+            lambda: self.animate_refresh_button(refresh_button, self.refresh_playtime_and_log_activity)
         )
         self.playtime_refresh_button = refresh_button
-        view_all_sessions_button = HoverButton("View All Sessions")
-        view_all_sessions_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
-        view_all_sessions_button.clicked.connect(self.view_all_play_sessions)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(10)
+        title_row.addWidget(title_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        title_layout = QVBoxLayout()
+        title_layout.setContentsMargins(0, 0, 0, 0)
+        title_layout.setSpacing(4)
+        title_layout.addLayout(title_row)
+        title_layout.addWidget(subtitle)
 
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
-        header_row.addWidget(title)
+        header_row.setSpacing(12)
+        header_row.addLayout(title_layout, 1)
         header_row.addWidget(self.playtime_game_combo)
-        header_row.addStretch()
-        header_row.addWidget(self.build_tracking_status())
         header_row.addWidget(refresh_button)
-        header_row.addWidget(view_all_sessions_button)
 
         self.playtime_cover_label = QLabel()
-        self.playtime_cover_label.setObjectName("detailCover")
+        self.playtime_cover_label.setObjectName("playtimeCover")
+        self.playtime_cover_label.setProperty("missingCover", True)
         self.playtime_cover_label.setFixedSize(110, 150)
         self.playtime_cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.playtime_cover_label.setTextFormat(Qt.TextFormat.RichText)
         self.playtime_cover_label.setWordWrap(True)
         self.playtime_title_label = QLabel("No game selected")
         self.playtime_title_label.setObjectName("detailHeroTitle")
+        self.playtime_title_label.setWordWrap(True)
         self.playtime_stars_label = QLabel(rating_stars_text(0))
         self.playtime_stars_label.setObjectName("detailStars")
         self.playtime_stars_label.setProperty("rated", False)
         self.playtime_meta_label = QLabel("-")
         self.playtime_meta_label.setObjectName("settingsNote")
-        self.playtime_notes_label = QLabel("No notes yet.")
-        self.playtime_notes_label.setObjectName("detailBodyText")
-        self.playtime_notes_label.setWordWrap(True)
-        self.playtime_notes_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-
-        play_button = HoverButton("Launch")
-        play_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
-        play_button.clicked.connect(self.launch_focused_playtime_game)
         open_folder_button = HoverButton("Open Folder")
+        open_folder_button.setObjectName("playtimeActionButton")
+        open_folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_folder_button.setToolTip("Open this game's folder")
         open_folder_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+        open_folder_button.setIconSize(QSize(16, 16))
         open_folder_button.clicked.connect(self.open_focused_playtime_folder)
         more_button = HoverButton("More")
+        more_button.setObjectName("playtimeActionButton")
+        more_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        more_button.setToolTip("More actions for this game")
         more_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
+        more_button.setIconSize(QSize(16, 16))
         more_button.clicked.connect(self.open_focused_playtime_more_menu)
 
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 0, 0, 0)
         action_row.setSpacing(8)
-        action_row.addWidget(play_button)
         action_row.addWidget(open_folder_button)
         action_row.addWidget(more_button)
         action_row.addStretch()
@@ -899,12 +1043,18 @@ class MainWindow(QMainWindow):
         hero_text.addLayout(action_row)
         hero_text.addStretch()
 
+        game_summary = QWidget()
+        game_summary_layout = QHBoxLayout(game_summary)
+        game_summary_layout.setContentsMargins(0, 0, 0, 0)
+        game_summary_layout.setSpacing(14)
+        game_summary_layout.addWidget(self.playtime_cover_label, 0, Qt.AlignmentFlag.AlignTop)
+        game_summary_layout.addLayout(hero_text, 1)
+
         hero_row = QHBoxLayout()
         hero_row.setContentsMargins(0, 0, 0, 0)
-        hero_row.setSpacing(18)
-        hero_row.addWidget(self.playtime_cover_label)
-        hero_row.addLayout(hero_text, 1)
-        hero_row.addWidget(self.playtime_notes_panel(), 1)
+        hero_row.setSpacing(14)
+        hero_row.addWidget(game_summary, 1)
+        hero_row.addWidget(self.playtime_tracking_status_card(), 1)
 
         stats_row = QHBoxLayout()
         stats_row.setContentsMargins(0, 0, 0, 0)
@@ -956,16 +1106,14 @@ class MainWindow(QMainWindow):
             theme_tokens(self.settings)["gridline"],
         )
         self.playtime_line_chart.point_clicked.connect(self.open_playtime_line_chart_details)
-        self.playtime_line_context_label = QLabel("")
-        self.playtime_line_context_label.setObjectName("detailsMeta")
         self.playtime_line_monthly_button = QPushButton("Monthly")
         self.playtime_line_monthly_button.setObjectName("segmentButton")
         self.playtime_line_monthly_button.setCheckable(True)
-        self.playtime_line_monthly_button.setChecked(True)
         self.playtime_line_monthly_button.clicked.connect(lambda: self.set_playtime_line_mode("Monthly"))
         self.playtime_line_daily_button = QPushButton("Daily")
         self.playtime_line_daily_button.setObjectName("segmentButton")
         self.playtime_line_daily_button.setCheckable(True)
+        self.playtime_line_daily_button.setChecked(True)
         self.playtime_line_daily_button.clicked.connect(lambda: self.set_playtime_line_mode("Daily"))
         self.playtime_line_month_combo = QComboBox()
         self.playtime_line_month_combo.setFixedWidth(145)
@@ -982,9 +1130,8 @@ class MainWindow(QMainWindow):
         playtime_line_controls_layout = QHBoxLayout(playtime_line_controls)
         playtime_line_controls_layout.setContentsMargins(0, 0, 0, 0)
         playtime_line_controls_layout.setSpacing(8)
-        playtime_line_controls_layout.addWidget(self.playtime_line_context_label)
-        playtime_line_controls_layout.addWidget(self.playtime_line_month_combo)
         playtime_line_controls_layout.addWidget(playtime_line_mode_segment)
+        playtime_line_controls_layout.addWidget(self.playtime_line_month_combo)
         self.playtime_month_chart = DonutChart()
         self.playtime_month_chart.set_empty_message("No monthly playtime yet")
         self.playtime_month_chart.set_text_colors(
@@ -1024,7 +1171,8 @@ class MainWindow(QMainWindow):
         self.playtime_activity_stack.addWidget(self.playtime_monthly_heatmap)
         self.playtime_sessions_table = QTableWidget(0, 4)
         self.playtime_sessions_table.setObjectName("gameList")
-        self.playtime_sessions_table.setHorizontalHeaderLabels(["Date", "Start", "End", "Duration"])
+        self.playtime_sessions_table.setColumnCount(6)
+        self.playtime_sessions_table.setHorizontalHeaderLabels(["Date", "Start", "End", "Duration", "Active", "Idle"])
         self.playtime_sessions_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.playtime_sessions_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.playtime_sessions_table.verticalHeader().setVisible(False)
@@ -1035,6 +1183,8 @@ class MainWindow(QMainWindow):
         self.playtime_sessions_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.playtime_sessions_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.playtime_sessions_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.playtime_sessions_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.playtime_sessions_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self.playtime_sessions_table.verticalHeader().setDefaultSectionSize(26)
         self.playtime_sessions_table.setIconSize(QSize(22, 22))
         self.playtime_sessions_table.itemDoubleClicked.connect(self.open_playtime_session_game)
@@ -1061,46 +1211,66 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 12, 0, 12)
         layout.setSpacing(14)
-        layout.addLayout(header_row)
         layout.addLayout(hero_row)
         layout.addLayout(stats_row)
         layout.addLayout(charts_row)
         layout.addLayout(lower_row)
 
         scroll.setWidget(page)
-        return scroll
+        return self.fixed_header_scroll_page(header_row, scroll, "playtimeToolPage")
 
-    def build_tracking_status(self) -> QWidget:
-        status = QFrame()
-        status.setObjectName("trackingStatus")
+    def playtime_tracking_status_card(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("trackingStateCard")
+        card.setProperty("state", "not_running")
+        card.setFixedHeight(150)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(12, 10, 12, 10)
+        card_layout.setSpacing(7)
 
-        dot = QLabel("●")
-        dot.setObjectName("trackingDot")
-        dot.setProperty("active", False)
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(8)
+        current_status = QLabel("Current Session Status")
+        current_status.setObjectName("trackingStateStatusLabel")
+        badge = QLabel("● Not Running")
+        badge.setObjectName("trackingStateBadge")
+        badge.setProperty("state", "not_running")
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_row.addWidget(current_status, 1)
+        status_row.addWidget(badge)
+        card_layout.addLayout(status_row)
 
-        icon = QLabel()
-        icon.setObjectName("trackingIcon")
-        icon.setFixedSize(14, 14)
+        primary = QLabel("No Active Session")
+        primary.setObjectName("trackingStatePrimary")
+        primary.setWordWrap(True)
+        card_layout.addWidget(primary)
 
-        text = QLabel("Idle")
-        text.setObjectName("trackingText")
-        text.setMinimumWidth(44)
-        text.setMaximumWidth(230)
+        description = QLabel("Launch the game to start tracking playtime")
+        description.setObjectName("trackingStateDescription")
+        description.setWordWrap(True)
+        card_layout.addWidget(description)
 
-        layout = QHBoxLayout(status)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(6)
-        layout.addWidget(dot)
-        layout.addWidget(icon)
-        layout.addWidget(text)
+        divider = QFrame()
+        divider.setObjectName("trackingStateDivider")
+        divider.setFrameShape(QFrame.Shape.HLine)
+        divider.setFrameShadow(QFrame.Shadow.Plain)
+        card_layout.addWidget(divider)
 
-        self.tracking_status = status
-        self.tracking_dot_label = dot
-        self.tracking_icon_label = icon
-        self.tracking_text_label = text
-        self.update_tracking_status()
+        footer = QLabel("")
+        footer.setObjectName("trackingStateFooter")
+        footer.setWordWrap(True)
+        card_layout.addWidget(footer)
 
-        return status
+        self.playtime_tracking_card = card
+        self.playtime_tracking_state_labels = {
+            "badge": badge,
+            "primary": primary,
+            "description": description,
+            "footer": footer,
+        }
+        self.refresh_playtime_tracking_cards()
+        return card
 
     def playtime_stat_card(
         self,
@@ -1213,25 +1383,6 @@ class MainWindow(QMainWindow):
 
         return panel
 
-    def playtime_notes_panel(self) -> QWidget:
-        panel = QFrame()
-        panel.setObjectName("playtimeCard")
-        panel.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        panel.customContextMenuRequested.connect(
-            lambda position, widget=panel: self.open_playtime_notes_context_menu(widget.mapToGlobal(position))
-        )
-
-        title_label = QLabel("Notes Preview")
-        title_label.setObjectName("detailsTitle")
-
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(8)
-        layout.addWidget(title_label)
-        layout.addWidget(self.playtime_notes_label, 1)
-
-        return panel
-
     def build_empty_state(self) -> QWidget:
         empty = QWidget()
         empty.setObjectName("emptyState")
@@ -1268,255 +1419,247 @@ class MainWindow(QMainWindow):
 
         title = QLabel("Backup & Restore")
         title.setObjectName("emptyTitle")
-        subtitle = QLabel("Protect your local library data, covers, settings, and archived history.")
+        title_icon = self.page_title_icon("assets/backup&restore/Backup size.png", sidebar=False)
+        subtitle = QLabel("Protect, export, and restore your local library data, covers, and settings.")
         subtitle.setObjectName("emptyDescription")
-        subtitle.setWordWrap(True)
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(10)
+        title_row.addWidget(title_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(title)
+        title_row.addStretch(1)
         title_layout = QVBoxLayout()
         title_layout.setContentsMargins(0, 0, 0, 0)
         title_layout.setSpacing(4)
-        title_layout.addWidget(title)
+        title_layout.addLayout(title_row)
         title_layout.addWidget(subtitle)
 
         refresh_button = HoverButton("Refresh")
         refresh_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
         refresh_button.setFixedSize(120, 38)
-        refresh_button.clicked.connect(
-            lambda: self.animate_refresh_button(refresh_button, self.refresh_backup_page)
-        )
+        refresh_button.clicked.connect(lambda: self.animate_refresh_button(refresh_button, self.refresh_backup_page))
         self.backup_refresh_button = refresh_button
-
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(12)
         header.addLayout(title_layout, 1)
         header.addWidget(refresh_button, 0, Qt.AlignmentFlag.AlignTop)
 
-        self.backup_active_count_label = QLabel("0")
-        self.backup_archived_count_label = QLabel("0")
-        self.backup_save_folder_count_label = QLabel("0")
-        self.backup_missing_exe_label = QLabel("0")
-        self.backup_data_size_label = QLabel("0 KB")
+        self.backup_data_folder_label = QLabel(str(DATA_DIR))
+        self.backup_last_path_label = QLabel("No backup yet")
+        self.backup_integrity_label = QLabel("OK")
+        for label in (self.backup_data_folder_label, self.backup_last_path_label):
+            label.setObjectName("backupDataValue")
+            label.setWordWrap(False)
+            label.setMinimumWidth(0)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.backup_data_folder_label.setToolTip(str(DATA_DIR))
+        self.backup_integrity_label.setObjectName("backupIntegrityValue")
+        self.backup_integrity_label.setProperty("state", "ok")
+
+        self.backup_history_table = self.statistics_table(["Date", "Action", "Status"])
+        self.backup_history_table.setObjectName("backupActivityTable")
+        self.configure_backup_history_table()
+
         self.backup_last_at_label = QLabel("Never")
         self.backup_last_size_label = QLabel("-")
         self.backup_health_label = QLabel("Needs Backup")
+        self.backup_missing_exe_label = QLabel("0")
+        self.backup_active_count_label = QLabel("0")
+        self.backup_archived_count_label = QLabel("0")
+        self.backup_save_folder_count_label = QLabel("0")
+        self.backup_data_size_label = QLabel("0 KB")
 
         overview_row = QHBoxLayout()
         overview_row.setContentsMargins(0, 0, 0, 0)
         overview_row.setSpacing(12)
-        overview_row.addWidget(
-            self.playtime_stat_card(
-                "Last Backup",
-                self.backup_last_at_label,
-                "assets/backup&restore/Last Backup.png",
-                icon_size=40,
-            )
-        )
-        overview_row.addWidget(
-            self.playtime_stat_card(
-                "Backup Size",
-                self.backup_last_size_label,
-                "assets/backup&restore/Backup size.png",
-                icon_size=40,
-            )
-        )
-        overview_row.addWidget(
-            self.playtime_stat_card(
-                "Health Status",
-                self.backup_health_label,
-                "assets/backup&restore/Health Status bad.png",
-                icon_size=40,
-                icon_label_attr="backup_health_icon_label",
-            )
-        )
-        overview_row.addWidget(
-            self.playtime_stat_card(
-                "Missing EXE",
-                self.backup_missing_exe_label,
-                "assets/backup&restore/Missing EXE.png",
-                icon_size=40,
-            )
-        )
+        overview_row.addWidget(self.playtime_stat_card(
+            "Last Backup", self.backup_last_at_label,
+            "assets/backup&restore/Last Backup.png", icon_size=40,
+        ))
+        overview_row.addWidget(self.playtime_stat_card(
+            "Backup Size", self.backup_last_size_label,
+            "assets/backup&restore/Backup size.png", icon_size=40,
+        ))
+        overview_row.addWidget(self.playtime_stat_card(
+            "Health Status", self.backup_health_label,
+            "assets/backup&restore/Health Status bad.png", icon_size=40,
+            icon_label_attr="backup_health_icon_label",
+        ))
+        overview_row.addWidget(self.playtime_stat_card(
+            "Missing EXE", self.backup_missing_exe_label,
+            "assets/backup&restore/Missing EXE.png", icon_size=40,
+        ))
 
         library_row = QHBoxLayout()
         library_row.setContentsMargins(0, 0, 0, 0)
         library_row.setSpacing(12)
-        library_row.addWidget(
-            self.playtime_stat_card(
-                "Active Games",
-                self.backup_active_count_label,
-                "assets/backup&restore/Active Games.png",
-                icon_size=40,
-            )
+        library_row.addWidget(self.playtime_stat_card(
+            "Active Games", self.backup_active_count_label,
+            "assets/backup&restore/Active Games.png", icon_size=40,
+        ))
+        archived_card = self.playtime_stat_card(
+            "Archived Records", self.backup_archived_count_label,
+            "assets/backup&restore/Archived Records.png", icon_size=40,
         )
-        archive_records_card = self.playtime_stat_card(
-            "Archived Records",
-            self.backup_archived_count_label,
-            "assets/backup&restore/Archived Records.png",
-            icon_size=40,
-        )
-        archive_records_card.setCursor(Qt.CursorShape.PointingHandCursor)
-        archive_records_card.setToolTip("Open archived game records.")
-        archive_records_card.mousePressEvent = lambda event: self.open_backup_archive_records_dialog()
-        library_row.addWidget(archive_records_card)
-        library_row.addWidget(
-            self.playtime_stat_card(
-                "Save Folders",
-                self.backup_save_folder_count_label,
-                "assets/backup&restore/Save Folders.png",
-                icon_size=40,
-            )
-        )
-        library_row.addWidget(
-            self.playtime_stat_card(
-                "Data Size",
-                self.backup_data_size_label,
-                "assets/backup&restore/Data Size.png",
-                icon_size=40,
-            )
-        )
+        archived_card.setCursor(Qt.CursorShape.PointingHandCursor)
+        archived_card.setToolTip("Open archived game records.")
+        archived_card.mousePressEvent = lambda event: self.open_backup_archive_records_dialog()
+        library_row.addWidget(archived_card)
+        library_row.addWidget(self.playtime_stat_card(
+            "Save Folders", self.backup_save_folder_count_label,
+            "assets/backup&restore/Save Folders.png", icon_size=40,
+        ))
+        library_row.addWidget(self.playtime_stat_card(
+            "Data Size", self.backup_data_size_label,
+            "assets/backup&restore/Data Size.png", icon_size=40,
+        ))
 
-        export_button = HoverButton("Export Full Library")
-        export_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton))
-        export_button.clicked.connect(self.export_library_backup)
-
-        restore_point_button = HoverButton("Create Restore Point")
-        restore_point_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton))
-        restore_point_button.clicked.connect(self.create_restore_point)
-
-        import_button = HoverButton("Import Full Library")
+        create_button = HoverButton("Create Backup")
+        create_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton))
+        create_button.clicked.connect(self.export_library_backup)
+        import_button = HoverButton("Import Backup")
         import_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton))
-        import_button.clicked.connect(self.import_library_backup)
-
-        restore_game_button = HoverButton("Restore Games")
-        restore_game_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton))
-        restore_game_button.clicked.connect(self.restore_game_backup_from_file)
-
-        validate_button = HoverButton("Validate File")
+        import_button.clicked.connect(lambda: self.import_backup_file())
+        validate_button = HoverButton("Validate Backup File")
         validate_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogApplyButton))
         validate_button.clicked.connect(self.validate_library_backup)
+        backups_folder_button = HoverButton("Open Backups Folder")
+        backups_folder_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+        backups_folder_button.clicked.connect(self.open_backups_folder)
 
-        validate_last_button = HoverButton("Validate Last")
-        validate_last_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogApplyButton))
-        validate_last_button.clicked.connect(self.validate_last_backup)
+        actions_card = QFrame()
+        actions_card.setObjectName("backupPageCard")
+        actions_layout = QVBoxLayout(actions_card)
+        actions_layout.setContentsMargins(20, 16, 20, 18)
+        actions_layout.setSpacing(0)
+        actions_title = QLabel("Actions")
+        actions_title.setObjectName("backupCardTitle")
+        actions_layout.addWidget(actions_title)
+        actions_layout.addSpacing(12)
+        actions_layout.addWidget(self.backup_divider())
+        actions_layout.addSpacing(12)
+        actions_layout.addWidget(self.backup_action_row(
+            "Backup Library", "Create Backup",
+            "Save a full backup zip of your games, covers, and settings.", create_button,
+        ))
+        actions_layout.addWidget(self.backup_divider())
+        actions_layout.addWidget(self.backup_action_row(
+            "Import Backup", "Import Backup",
+            "Choose a full-library or selected-game backup to import.", import_button,
+        ))
+        actions_layout.addStretch(1)
+        actions_layout.addWidget(self.backup_divider())
+        actions_layout.addSpacing(14)
+        utility_row = QHBoxLayout()
+        utility_row.setContentsMargins(0, 0, 0, 0)
+        utility_row.setSpacing(10)
+        validate_button.setMinimumHeight(38)
+        backups_folder_button.setMinimumHeight(38)
+        utility_row.addWidget(validate_button, 1)
+        utility_row.addWidget(backups_folder_button, 1)
+        actions_layout.addLayout(utility_row)
 
-        open_last_button = HoverButton("Open Last Backup")
-        open_last_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
-        open_last_button.clicked.connect(self.open_last_backup_folder)
+        data_card = QFrame()
+        data_card.setObjectName("backupPageCard")
+        data_layout = QVBoxLayout(data_card)
+        data_layout.setContentsMargins(20, 16, 20, 16)
+        data_layout.setSpacing(0)
+        data_title = QLabel("Data & Activity")
+        data_title.setObjectName("backupCardTitle")
+        data_layout.addWidget(data_title)
+        data_layout.addSpacing(12)
+        data_layout.addWidget(self.backup_divider())
+        data_layout.addSpacing(14)
+        local_title = QLabel("Local Data Status")
+        local_title.setObjectName("backupSectionTitle")
+        data_layout.addWidget(local_title)
+        data_layout.addSpacing(8)
+        data_layout.addWidget(self.backup_status_row("Data Folder:", self.backup_data_folder_label))
+        data_layout.addWidget(self.backup_status_row("Last Backup:", self.backup_last_path_label))
+        integrity_value = QLabel("●  OK")
+        integrity_value.setObjectName("backupIntegrityValue")
+        integrity_value.setProperty("state", "ok")
+        self.backup_integrity_label = integrity_value
+        data_layout.addWidget(self.backup_status_row("Data Integrity:", integrity_value))
+        data_layout.addSpacing(12)
+        data_layout.addWidget(self.backup_divider())
+        data_layout.addSpacing(10)
 
-        open_folder_button = HoverButton("Open Data Folder")
-        open_folder_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
-        open_folder_button.clicked.connect(self.open_data_folder)
-
-        reload_button = HoverButton("Reload Library")
-        reload_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
-        reload_button.clicked.connect(self.reload_library_from_backup_page)
-
-        action_panel = self.backup_actions_panel(
-            [
-                (
-                    "Primary",
-                    [
-                        (
-                            "Create Restore Point",
-                            "Quick local safety backup before risky changes.",
-                            restore_point_button,
-                        ),
-                        (
-                            "Export Full Library",
-                            "Create a portable full-library zip with games, covers, settings, and history.",
-                            export_button,
-                        ),
-                        (
-                            "Import Full Library",
-                            "Merge or overwrite your whole library from a full-library backup.",
-                            import_button,
-                        ),
-                        (
-                            "Restore Games",
-                            "Restore one or more games from a selected-games backup zip.",
-                            restore_game_button,
-                        ),
-                    ],
-                ),
-                (
-                    "Validation",
-                    [
-                        (
-                            "Validate Backup File",
-                            "Inspect any backup zip without importing or restoring.",
-                            validate_button,
-                        ),
-                        (
-                            "Validate Last Backup",
-                            "Check the most recently exported backup.",
-                            validate_last_button,
-                        ),
-                    ],
-                ),
-                (
-                    "Locations",
-                    [
-                        (
-                            "Open Last Backup Folder",
-                            "Open the folder containing the latest exported backup.",
-                            open_last_button,
-                        ),
-                        (
-                            "Open Data Folder",
-                            "Open the local app data folder.",
-                            open_folder_button,
-                        ),
-                    ],
-                ),
-                (
-                    "Maintenance",
-                    [
-                        (
-                            "Reload Library",
-                            "Reload games and archived records from disk.",
-                            reload_button,
-                        ),
-                    ],
-                ),
-            ]
-        )
-
-        self.backup_data_folder_label = self.backup_path_label(str(DATA_DIR))
-        self.backup_library_path_label = self.backup_path_label(str(LIBRARY_FILE))
-        self.backup_archive_path_label = self.backup_path_label(str(ARCHIVE_FILE))
-        self.backup_last_path_label = self.backup_path_label("No backup exported yet.")
-        self.backup_history_table = self.statistics_table(["Date", "Action", "Status"])
-        self.configure_backup_history_table()
-
-        details_panel = self.backup_details_panel()
-        self.backup_protected_games_table = self.statistics_table(["Game", "Executable", "Cover", "Save Folder"])
-        self.configure_backup_protected_games_table()
+        activity_header = QHBoxLayout()
+        activity_header.setContentsMargins(0, 0, 0, 0)
+        activity_title = QLabel("Recent Activity")
+        activity_title.setObjectName("backupSectionTitle")
+        view_all_button = QPushButton("View All")
+        view_all_button.setObjectName("backupViewAllButton")
+        view_all_button.clicked.connect(self.open_backup_history_dialog)
+        activity_header.addWidget(activity_title)
+        activity_header.addStretch(1)
+        activity_header.addWidget(view_all_button)
+        data_layout.addLayout(activity_header)
+        data_layout.addSpacing(6)
+        data_layout.addWidget(self.backup_history_table, 1)
 
         content_row = QHBoxLayout()
         content_row.setContentsMargins(0, 0, 0, 0)
-        content_row.setSpacing(12)
-        content_row.addWidget(action_panel, 1)
-        content_row.addWidget(details_panel, 1)
+        content_row.setSpacing(18)
+        content_row.addWidget(actions_card, 1)
+        content_row.addWidget(data_card, 1)
 
-        note = QLabel(
-            "Tip: use Merge when moving between PCs. It keeps current data and combines matching games by game_id first."
-        )
-        note.setObjectName("settingsNote")
-        note.setWordWrap(True)
-
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 12, 0, 12)
-        layout.setSpacing(14)
-        layout.addLayout(header)
-        layout.addLayout(overview_row)
-        layout.addLayout(library_row)
-        layout.addLayout(content_row, 1)
-        layout.addWidget(self.playtime_table_panel("Protected Games", self.backup_protected_games_table), 1)
-        layout.addWidget(note)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 12, 0, 12)
+        page_layout.setSpacing(12)
+        page_layout.addLayout(overview_row)
+        page_layout.addLayout(library_row)
+        page_layout.addLayout(content_row, 1)
 
         scroll.setWidget(page)
-        return scroll
+        self.refresh_backup_page()
+        return self.fixed_header_scroll_page(header, scroll, "backupToolPage")
+
+    def backup_action_row(self, eyebrow: str, title: str, description: str, button: QPushButton) -> QWidget:
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 12, 0, 12)
+        row_layout.setSpacing(16)
+        text_layout = QVBoxLayout()
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(3)
+        eyebrow_label = QLabel(eyebrow)
+        eyebrow_label.setObjectName("backupEyebrow")
+        title_label = QLabel(title)
+        title_label.setObjectName("backupActionTitle")
+        description_label = QLabel(description)
+        description_label.setObjectName("backupActionDescription")
+        description_label.setWordWrap(True)
+        text_layout.addWidget(eyebrow_label)
+        text_layout.addWidget(title_label)
+        text_layout.addWidget(description_label)
+        button.setMinimumWidth(140)
+        button.setMinimumHeight(40)
+        row_layout.addLayout(text_layout, 1)
+        row_layout.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        return row
+
+    def backup_status_row(self, title: str, value: QLabel) -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 5, 0, 5)
+        layout.setSpacing(12)
+        title_label = QLabel(title)
+        title_label.setObjectName("backupDataLabel")
+        title_label.setFixedWidth(105)
+        value.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(title_label)
+        layout.addWidget(value, 1)
+        return row
+
+    def backup_divider(self) -> QFrame:
+        divider = QFrame()
+        divider.setObjectName("backupDivider")
+        divider.setFixedHeight(1)
+        return divider
 
     def backup_path_label(self, text: str) -> QLabel:
         label = QLabel(text)
@@ -1536,6 +1679,8 @@ class MainWindow(QMainWindow):
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeaderItem(1).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        table.horizontalHeaderItem(2).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
 
     def configure_backup_history_table(self) -> None:
@@ -1543,14 +1688,17 @@ class MainWindow(QMainWindow):
             return
 
         table = self.backup_history_table
-        table.setMinimumHeight(190)
-        table.setMaximumHeight(220)
         table.setColumnCount(3)
         table.setHorizontalHeaderLabels(["Date", "Action", "Status"])
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.verticalHeader().setDefaultSectionSize(38)
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        table.setMinimumHeight(220)
+        table.horizontalHeader().setFixedHeight(32)
+        table.setFixedHeight(32 + (3 * 38) + 2)
+        table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         table.customContextMenuRequested.connect(self.open_backup_history_context_menu)
         table.itemDoubleClicked.connect(lambda item: self.show_backup_history_details(item.row()))
@@ -1719,6 +1867,7 @@ class MainWindow(QMainWindow):
 
         title = QLabel("Statistics")
         title.setObjectName("emptyTitle")
+        title_icon = self.page_title_icon("statistics.png")
 
         subtitle = QLabel("Overview of your game library and historical playtime")
         subtitle.setObjectName("emptyDescription")
@@ -1726,7 +1875,13 @@ class MainWindow(QMainWindow):
         title_layout = QVBoxLayout()
         title_layout.setContentsMargins(0, 0, 0, 0)
         title_layout.setSpacing(4)
-        title_layout.addWidget(title)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(10)
+        title_row.addWidget(title_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        title_layout.addLayout(title_row)
         title_layout.addWidget(subtitle)
 
         refresh_button = HoverButton("Refresh")
@@ -1814,9 +1969,10 @@ class MainWindow(QMainWindow):
             theme_tokens(self.settings)["text_muted"],
             theme_tokens(self.settings)["panel_bg"],
         )
+        self.statistics_status_chart.set_segment_separator_color(theme_tokens(self.settings)["panel_bg"])
         self.statistics_status_chart.label_clicked.connect(self.open_statistics_status_games_by_status)
         self.statistics_status_chart.center_clicked.connect(self.open_statistics_status_summary)
-        self.statistics_status_table = self.statistics_table(["Status", "Games", "Percent"])
+        self.statistics_status_table = self.statistics_table(["STATUS", "GAMES", "SHARE"])
         self.configure_completion_status_table()
         self.statistics_status_table.itemClicked.connect(self.open_statistics_status_games)
         self.statistics_most_played_chart = PlaytimeBarChart()
@@ -1861,7 +2017,6 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 12, 0, 12)
         layout.setSpacing(14)
-        layout.addLayout(header)
         layout.addLayout(stats_row)
         layout.addWidget(
             self.playtime_table_panel(
@@ -1874,7 +2029,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(lower_row, 1)
 
         scroll.setWidget(page)
-        return scroll
+        return self.fixed_header_scroll_page(header, scroll, "statisticsToolPage")
 
     def statistics_table(self, headers: list[str]) -> QTableWidget:
         table = QTableWidget(0, len(headers))
@@ -1904,15 +2059,18 @@ class MainWindow(QMainWindow):
             return
 
         table = self.statistics_status_table
+        table.setObjectName("completionStatusTable")
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.setShowGrid(False)
         table.horizontalHeader().setStretchLastSection(False)
-        table.horizontalHeader().setMinimumSectionSize(42)
+        table.horizontalHeader().setMinimumSectionSize(36)
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        table.verticalHeader().setDefaultSectionSize(34)
-        table.setFixedHeight(226)
+        table.horizontalHeader().setFixedHeight(32)
+        table.verticalHeader().setDefaultSectionSize(38)
+        table.setFixedHeight(32 + (len(GAME_STATUS_OPTIONS) * 38) + 2)
         table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def configure_category_playtime_table(self) -> None:
@@ -1973,17 +2131,26 @@ class MainWindow(QMainWindow):
 
         title_label = QLabel("Completion Status")
         title_label.setObjectName("detailsTitle")
+        self.statistics_status_total_label = QLabel("0 Games total")
+        self.statistics_status_total_label.setObjectName("completionStatusTotal")
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(4, 0, 4, 0)
+        title_row.setSpacing(10)
+        title_row.addWidget(title_label)
+        title_row.addWidget(self.statistics_status_total_label)
+        title_row.addStretch()
 
         content_row = QHBoxLayout()
         content_row.setContentsMargins(0, 0, 0, 0)
         content_row.setSpacing(6)
-        content_row.addWidget(self.statistics_status_chart, 3)
-        content_row.addWidget(self.statistics_status_table, 4)
+        content_row.addWidget(self.statistics_status_chart, 2)
+        content_row.addWidget(self.statistics_status_table, 3, Qt.AlignmentFlag.AlignVCenter)
 
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
-        layout.addWidget(title_label)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(12)
+        layout.addLayout(title_row)
         layout.addLayout(content_row, 1)
 
         return panel
@@ -2075,13 +2242,96 @@ class MainWindow(QMainWindow):
                 self.game_grid.select_game(self.selected_game)
 
         if active_button is not None:
+            active_kind = "list" if mode == "list" else "grid"
+            active_button.setIcon(
+                library_toolbar_icon(active_kind, 18, accent_tokens(self.settings)["dark"])
+            )
             active_button.setObjectName("toolbarActive")
             active_button.style().unpolish(active_button)
             active_button.style().polish(active_button)
         if inactive_button is not None:
-            inactive_button.setObjectName("")
+            inactive_kind = "grid" if mode == "list" else "list"
+            inactive_button.setIcon(
+                library_toolbar_icon(inactive_kind, 18, theme_tokens(self.settings)["text_muted"])
+            )
+            inactive_button.setObjectName("toolbarViewToggle")
             inactive_button.style().unpolish(inactive_button)
             inactive_button.style().polish(inactive_button)
+
+    def show_sort_menu(self) -> None:
+        if self.sort_menu is None or self.sort_combo is None:
+            return
+        if self.sort_menu.isVisible():
+            self.sort_menu.hide()
+            return
+
+        self.update_sort_control()
+        content = self.centralWidget()
+        if content is None:
+            return
+
+        content_origin = content.mapToGlobal(QPoint(0, 0))
+        content_left = content_origin.x() + 8
+        content_right = content_origin.x() + content.width() - 8
+        content_top = content_origin.y() + 8
+        content_bottom = content_origin.y() + content.height() - 8
+        menu_width = min(self.sort_combo.width(), max(1, content_right - content_left))
+        self.sort_menu.setFixedWidth(menu_width)
+        menu_height = min(self.sort_menu.sizeHint().height(), max(1, content_bottom - content_top))
+        self.sort_menu.setMaximumHeight(menu_height)
+
+        button_origin = self.sort_combo.mapToGlobal(QPoint(0, 0))
+        x = button_origin.x() + self.sort_combo.width() - menu_width
+        x = max(content_left, min(x, content_right - menu_width))
+        y = button_origin.y() + self.sort_combo.height()
+        if y + menu_height > content_bottom:
+            y = button_origin.y() - menu_height
+        y = max(content_top, min(y, content_bottom - menu_height))
+        self.sort_menu.popup(QPoint(x, y))
+        self.sort_combo.setChecked(True)
+
+    def eventFilter(self, watched, event) -> bool:
+        # A popup menu closes on an outside click, then Qt can deliver that same
+        # click to the sort button. Consume it so the menu does not reopen.
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and self.sort_menu is not None
+            and self.sort_menu.isVisible()
+            and self.sort_combo is not None
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            button_origin = self.sort_combo.mapToGlobal(QPoint(0, 0))
+            button_rect = QRect(button_origin, self.sort_combo.size())
+            if button_rect.contains(event.globalPosition().toPoint()):
+                self.sort_menu.hide()
+                return True
+        return super().eventFilter(watched, event)
+
+    def update_sort_control(self) -> None:
+        if self.sort_combo is None:
+            return
+        criterion = self.sort_mode
+        descending = self.sort_directions.get(criterion, True)
+        direction = "↓" if descending else "↑"
+        self.sort_combo.setText(f"Sort: {criterion} {direction} ▾")
+        for name, action in self.sort_actions.items():
+            action.setChecked(name == criterion)
+            descending = self.sort_directions.get(name, True)
+            if name == "Name":
+                indicator = "Z→A" if descending else "A→Z"
+            elif name == "My Rating":
+                indicator = "★↓" if descending else "★↑"
+            else:
+                indicator = "↓" if descending else "↑"
+            action.setText(f"{name}\t{indicator}")
+
+    def toggle_sort_direction(self, criterion: str | None = None) -> None:
+        criterion = criterion or self.sort_mode
+        if criterion not in self.sort_directions:
+            return
+        self.sort_directions[criterion] = not self.sort_directions[criterion]
+        self.update_sort_control()
+        self.refresh_library_view()
 
     def categories(self) -> list[str]:
         game_categories = {game.category for game in self.games if game.category}
@@ -2252,6 +2502,7 @@ class MainWindow(QMainWindow):
 
         self.rebuild_category_rows()
         self.refresh_library_view()
+        self.log_activity(f"Renamed category {category} to {new_category} ({renamed_count} games)", "✎")
 
     def remove_category(self, category: str) -> None:
         if category == "Uncategorized":
@@ -2290,6 +2541,7 @@ class MainWindow(QMainWindow):
 
         self.rebuild_category_rows()
         self.refresh_library_view()
+        self.log_activity(f"Removed category {category}; {affected_count} games moved to Uncategorized", "−")
 
     def filtered_games(self) -> list[Game]:
         query = self.search_text.casefold()
@@ -2317,28 +2569,40 @@ class MainWindow(QMainWindow):
         return self.sorted_games(games)
 
     def sorted_games(self, games: list[Game]) -> list[Game]:
-        if self.sort_mode == "Name (Z-A)":
-            return sorted(games, key=lambda game: game.title.casefold(), reverse=True)
-        if self.sort_mode == "Recently Added":
-            return list(reversed(games))
-        if self.sort_mode == "Last Played":
-            return sorted(games, key=lambda game: game.last_played, reverse=True)
-        if self.sort_mode == "Most Played":
-            return sorted(games, key=lambda game: game.total_play_seconds, reverse=True)
-        if self.sort_mode == "Launch Count":
-            return sorted(games, key=lambda game: game.launch_count, reverse=True)
-        if self.sort_mode in {"Rating (High-Low)", "My Rating (High-Low)"}:
-            return sorted(games, key=lambda game: (-float(game.rating or 0), game.title.casefold()))
-        if self.sort_mode in {"Rating (Low-High)", "My Rating (Low-High)"}:
-            return sorted(games, key=lambda game: (float(game.rating or 0), game.title.casefold()))
-        return sorted(games, key=lambda game: game.title.casefold())
+        criterion = self.sort_mode
+        descending = self.sort_directions.get(criterion, True)
+        if criterion == "Recently Added":
+            return list(reversed(games)) if descending else list(games)
+        if criterion == "Last Played":
+            return sorted(games, key=lambda game: game.last_played, reverse=descending)
+        if criterion == "Most Played":
+            return sorted(games, key=lambda game: game.total_play_seconds, reverse=descending)
+        if criterion == "Launch Count":
+            return sorted(games, key=lambda game: game.launch_count, reverse=descending)
+        if criterion == "My Rating":
+            return sorted(
+                games,
+                key=lambda game: ((-float(game.rating or 0) if descending else float(game.rating or 0)), game.title.casefold()),
+            )
+        return sorted(games, key=lambda game: game.title.casefold(), reverse=descending)
 
     def set_search_text(self, text: str) -> None:
         self.search_text = text.strip()
         self.refresh_library_view()
 
     def set_sort_mode(self, mode: str) -> None:
-        self.sort_mode = mode
+        if mode.startswith("Name"):
+            self.sort_mode = "Name"
+            self.sort_directions["Name"] = mode == "Name (Z-A)" if mode in {"Name (A-Z)", "Name (Z-A)"} else self.sort_directions["Name"]
+        elif mode in {"Rating (High-Low)", "Rating (Low-High)", "My Rating (High-Low)", "My Rating (Low-High)"}:
+            self.sort_mode = "My Rating"
+            if "Low-High" in mode:
+                self.sort_directions["My Rating"] = False
+            elif "High-Low" in mode:
+                self.sort_directions["My Rating"] = True
+        else:
+            self.sort_mode = mode
+        self.update_sort_control()
         self.refresh_library_view()
 
     def set_category_filter(self, category: str | None) -> None:
@@ -2351,17 +2615,15 @@ class MainWindow(QMainWindow):
         self.active_category = None
         if (
             filter_name == "recent"
-            and self.sort_combo is not None
-            and self.sort_combo.currentText() != "Last Played"
+            and self.sort_mode != "Last Played"
         ):
-            self.sort_combo.setCurrentText("Last Played")
+            self.set_sort_mode("Last Played")
             return
         if (
             filter_name == "playtime"
-            and self.sort_combo is not None
-            and self.sort_combo.currentText() != "Most Played"
+            and self.sort_mode != "Most Played"
         ):
-            self.sort_combo.setCurrentText("Most Played")
+            self.set_sort_mode("Most Played")
             return
         self.refresh_library_view()
 
@@ -2384,12 +2646,18 @@ class MainWindow(QMainWindow):
         if self.active_library_filter in {"playtime", "statistics", "backup"}:
             if self.library_toolbar is not None:
                 self.library_toolbar.setVisible(False)
+            if self.main_header_container is not None:
+                self.main_header_container.setVisible(False)
+            self.main_header_icon.setVisible(False)
             self.main_header_title.setVisible(False)
             self.main_header_subtitle.setVisible(False)
             return
 
         if self.library_toolbar is not None:
             self.library_toolbar.setVisible(True)
+        if self.main_header_container is not None:
+            self.main_header_container.setVisible(True)
+        self.main_header_icon.setVisible(True)
         self.main_header_title.setVisible(True)
         self.main_header_subtitle.setVisible(True)
 
@@ -2792,7 +3060,7 @@ class MainWindow(QMainWindow):
             self.playtime_line_daily_button.setChecked(self.playtime_line_mode_value == "Daily")
             self.playtime_line_daily_button.blockSignals(False)
         if self.playtime_line_month_combo is not None:
-            self.playtime_line_month_combo.setVisible(self.playtime_line_mode_value == "Daily")
+            self.playtime_line_month_combo.setVisible(True)
         self.refresh_playtime_page()
 
     def playtime_line_mode(self) -> str:
@@ -2803,12 +3071,59 @@ class MainWindow(QMainWindow):
             return
 
         value = self.playtime_line_month_combo.itemData(index)
+        if self.playtime_line_mode() == "Monthly":
+            self.playtime_line_year_value = "all" if value == "all" else "year"
+            self.refresh_playtime_page()
+            return
+        if value == "custom_range":
+            selected = self.choose_playtime_custom_range()
+            if selected is not None:
+                self.playtime_line_custom_range = selected
+                self.playtime_line_custom_active = True
+                self.refresh_playtime_page()
+            else:
+                self.refresh_playtime_page()
+            return
         selected_month = self.parse_session_time(value) if value else None
         if selected_month is None:
             return
 
+        self.playtime_line_custom_active = False
         self.playtime_heatmap_selected_month = selected_month
         self.refresh_playtime_page()
+
+    def choose_playtime_custom_range(self) -> tuple[datetime, datetime] | None:
+        now = datetime.now()
+        current_start = self.playtime_line_custom_range[0] if self.playtime_line_custom_range else self.current_heatmap_month_start()
+        current_end = self.playtime_line_custom_range[1] if self.playtime_line_custom_range else now
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Choose Date Range")
+        form = QFormLayout(dialog)
+        start_input = QDateEdit(QDate(current_start.year, current_start.month, current_start.day))
+        end_input = QDateEdit(QDate(current_end.year, current_end.month, current_end.day))
+        for date_input in (start_input, end_input):
+            date_input.setCalendarPopup(True)
+            date_input.setDisplayFormat("MMM d, yyyy")
+            date_input.setMaximumDate(QDate.currentDate())
+        form.addRow("From", start_input)
+        form.addRow("To", end_input)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        start_date = start_input.date().toPython()
+        end_date = end_input.date().toPython()
+        if end_date < start_date:
+            QMessageBox.information(self, "Invalid Date Range", "The end date must be on or after the start date.")
+            return None
+        return (
+            datetime.combine(start_date, datetime.min.time()),
+            datetime.combine(end_date, datetime.min.time()),
+        )
 
     def selected_playtime_heatmap_week_start(self, activity_weeks: set[datetime]) -> datetime:
         current_week = self.current_heatmap_week_start()
@@ -2828,10 +3143,6 @@ class MainWindow(QMainWindow):
         available_months.add(current_month)
         if self.playtime_heatmap_selected_month in available_months:
             return self.playtime_heatmap_selected_month
-        if current_month in activity_months:
-            return current_month
-        if activity_months:
-            return max(activity_months)
         return current_month
 
     def rebuild_playtime_heatmap_period_combo(
@@ -2887,19 +3198,43 @@ class MainWindow(QMainWindow):
             return
 
         current_month = self.current_heatmap_month_start()
-        periods = sorted(set(activity_months) | {current_month}, reverse=True)
+        previous_month = (current_month - timedelta(days=1)).replace(day=1)
+        periods = sorted(set(activity_months) | {current_month, previous_month}, reverse=True)
         combo = self.playtime_line_month_combo
         combo.blockSignals(True)
         combo.clear()
-        for period in periods:
-            label = "This Month" if period == current_month else self.heatmap_month_label(period)
-            if period == current_month and period not in activity_months:
-                label += " (No Activity)"
-            combo.addItem(label, period.isoformat(timespec="seconds"))
-
-        selected_index = combo.findData(selected_month.isoformat(timespec="seconds"))
+        if self.playtime_line_mode() == "Monthly":
+            current_year = datetime.now().year
+            combo.addItem(f"This Year ({current_year})", "year")
+            combo.addItem("All Time", "all")
+            selected_index = combo.findData(self.playtime_line_year_value)
+        else:
+            previous_month = (current_month - timedelta(days=1)).replace(day=1)
+            for period in periods:
+                label = (
+                    "This Month" if period == current_month
+                    else "Last Month" if period == previous_month
+                    else self.heatmap_month_label(period)
+                )
+                if period == current_month and period not in activity_months:
+                    label += " (No Activity)"
+                combo.addItem(label, period.isoformat(timespec="seconds"))
+            if self.playtime_line_custom_range is not None:
+                custom_start, custom_end = self.playtime_line_custom_range
+                combo.addItem("Custom Range", "custom_range")
+                combo.setItemData(
+                    combo.count() - 1,
+                    f"Custom: {custom_start:%b %d} – {custom_end:%b %d, %Y}",
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+            else:
+                combo.addItem("Custom Range…", "custom_range")
+            selected_index = combo.findData(
+                "custom_range" if self.playtime_line_custom_active
+                else selected_month.isoformat(timespec="seconds")
+            )
         combo.setCurrentIndex(max(0, selected_index))
-        combo.setVisible(self.playtime_line_mode() == "Daily")
+        combo.setVisible(True)
         combo.blockSignals(False)
 
     def playtime_focus_candidates(self) -> list[Game]:
@@ -2968,12 +3303,174 @@ class MainWindow(QMainWindow):
             reverse=True,
         )
 
+    def refresh_playtime_and_log_activity(self) -> None:
+        self.refresh_playtime_page()
+        game = self.playtime_focus_game
+        activity = (
+            f"Playtime tracking refreshed for {game.title}"
+            if game is not None
+            else "Playtime tracking refreshed"
+        )
+        self.log_activity(activity, "↻")
+
+    def log_activity(self, message: str, icon: str = "•", tone: str | None = None) -> None:
+        if self.recent_activity_label is None:
+            return
+
+        normalized_message = message.casefold()
+        if tone is None:
+            if any(term in normalized_message for term in ("validation failed", "backup validation failed")) or normalized_message.startswith(("removed ", "cleared ")):
+                tone = "negative"
+            elif normalized_message.startswith((
+                "added ", "launched ", "saved ", "backed up ", "exported ", "imported ",
+                "merged ", "restored ", "created restore point", "backup validated successfully",
+            )):
+                tone = "positive"
+            else:
+                tone = "neutral"
+
+        tone_colors = {
+            "positive": "#4ade80",
+            "negative": "#fb7185",
+            "neutral": "#93c5fd",
+        }
+        tone_color = tone_colors.get(tone, tone_colors["neutral"])
+
+        action_prefixes = (
+            "playtime tracking refreshed", "backup validation failed", "backup validated successfully",
+            "updated archive record", "updated game details", "updated notes", "updated cover",
+            "removed archive record", "removed category", "renamed category", "removed cover",
+            "status changed", "created restore point", "cleared playtime data", "saved ",
+            "backed up", "exported", "imported", "merged", "restored", "launched", "added",
+            "removed", "archived", "updated", "renamed", "cleared",
+        )
+        status_marker = normalized_message.find(" status changed:")
+        if status_marker >= 0:
+            action = message[:status_marker + len(" status changed:")]
+        else:
+            action = next(
+                (message[:len(prefix)].strip() for prefix in action_prefixes if normalized_message.startswith(prefix.strip())),
+                message.split(maxsplit=1)[0] if message else "",
+            )
+        remaining = escape(message[len(action):])
+        remaining = re.sub(
+            r"(?<![A-Za-z])\d+(?:\.\d+)?(?:\s?(?:h|m|s))?",
+            lambda match: f'<b style="color:{tone_color};">{match.group(0)}</b>',
+            remaining,
+            flags=re.IGNORECASE,
+        )
+        remaining = re.sub(r"(→\s*)([^<]+)$", r"\1<b>\2</b>", remaining)
+        activity_html = (
+            f'<span style="color:{tone_color}; font-weight:700;">{escape(icon)}  {escape(action)}</span>'
+            f'<span style="color:#e2e8f0;">{remaining}</span>'
+        )
+        timestamp = datetime.now().strftime("%I:%M %p").lstrip("0")
+        self.recent_activity_label.setText(
+            f'{activity_html}<span style="color:#8293a7;">  ·  {escape(timestamp)}</span>'
+        )
+        self.recent_activity_label.setToolTip(message)
+        self.show_recent_activity()
+        self.recent_activity_timer.start(4000)
+
+    def animate_recent_activity_to(self, y: int, finished_callback) -> None:
+        label = self.recent_activity_label
+        if label is None:
+            return
+
+        self.activity_log_animation_generation += 1
+        generation = self.activity_log_animation_generation
+        if self.activity_log_animation is not None:
+            self.activity_log_animation.stop()
+            self.activity_log_animation.deleteLater()
+
+        animation = QPropertyAnimation(label, b"pos", self)
+        animation.setDuration(220)
+        animation.setStartValue(label.pos())
+        animation.setEndValue(QPoint(0, y))
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def finish_transition() -> None:
+            if generation != self.activity_log_animation_generation:
+                return
+            self.activity_log_animation = None
+            animation.deleteLater()
+            finished_callback()
+
+        animation.finished.connect(finish_transition)
+        self.activity_log_animation = animation
+        animation.start()
+
+    def show_recent_activity(self) -> None:
+        label = self.recent_activity_label
+        if label is None:
+            return
+
+        area = label.parentWidget()
+        if not self.activity_log_animation_enabled or area is None:
+            if self.activity_log_animation is not None:
+                self.activity_log_animation.stop()
+                self.activity_log_animation.deleteLater()
+                self.activity_log_animation = None
+            label.move(0, 0)
+            self.activity_log_visible = True
+            self.activity_log_dismissing = False
+            return
+
+        was_visible = self.activity_log_visible
+        if not was_visible:
+            label.move(0, area.height())
+        self.activity_log_visible = True
+        self.activity_log_dismissing = False
+        self.animate_recent_activity_to(0, lambda: None)
+
+    def hide_recent_activity(self) -> None:
+        label = self.recent_activity_label
+        if label is None:
+            return
+
+        area = label.parentWidget()
+        if not self.activity_log_animation_enabled or area is None:
+            self.clear_recent_activity()
+            return
+
+        self.activity_log_dismissing = True
+
+        def finish_hiding() -> None:
+            if self.recent_activity_label is None:
+                return
+            self.recent_activity_label.clear()
+            self.recent_activity_label.setToolTip("")
+            self.recent_activity_label.move(0, area.height())
+            self.activity_log_visible = False
+            self.activity_log_dismissing = False
+
+        self.animate_recent_activity_to(area.height(), finish_hiding)
+
+    def log_game_status_change(self, game_title: str, old_status: str, new_status: str) -> None:
+        if old_status == new_status:
+            return
+
+        activity = f"{game_title} status changed: {old_status} → {new_status}"
+        status_tone = "positive" if new_status in {"Playing", "Completed"} else (
+            "negative" if new_status == "Dropped" else "neutral"
+        )
+        self.log_activity(activity, "✓", status_tone)
+
+    def clear_recent_activity(self) -> None:
+        if self.recent_activity_label is not None:
+            self.recent_activity_label.clear()
+            self.recent_activity_label.setToolTip("")
+            self.recent_activity_label.move(0, 0)
+        self.activity_log_visible = False
+        self.activity_log_dismissing = False
+
     def refresh_playtime_page(self) -> None:
         candidates = self.playtime_focus_candidates()
         self.sync_playtime_game_combo(candidates)
         game = self.playtime_focus_game
         if game is None:
             return
+        self.refresh_playtime_tracking_cards()
 
         sessions = self.focused_playtime_sessions(game)
         session_rows = [(game, session) for session in sessions]
@@ -2995,6 +3492,7 @@ class MainWindow(QMainWindow):
         if self.playtime_cover_label is not None:
             self.playtime_cover_label.clear()
             self.playtime_cover_label.setText(self.playtime_cover_placeholder_text(game))
+            has_cover = False
             if game.cover and Path(game.cover).exists():
                 pixmap = QPixmap(game.cover)
                 if not pixmap.isNull():
@@ -3006,6 +3504,10 @@ class MainWindow(QMainWindow):
                             Qt.TransformationMode.SmoothTransformation,
                         )
                     )
+                    has_cover = True
+            self.playtime_cover_label.setProperty("missingCover", not has_cover)
+            self.playtime_cover_label.style().unpolish(self.playtime_cover_label)
+            self.playtime_cover_label.style().polish(self.playtime_cover_label)
 
         if self.playtime_total_label is not None:
             self.playtime_total_label.setText(format_duration(game.total_play_seconds))
@@ -3040,30 +3542,41 @@ class MainWindow(QMainWindow):
                 duration_item = QTableWidgetItem(format_duration(duration_seconds))
                 duration_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.playtime_sessions_table.setItem(row, 3, duration_item)
+                if session.get("activity_tracking") == "foreground":
+                    active_item = QTableWidgetItem(format_duration(int(session.get("active_seconds", 0) or 0)))
+                    idle_item = QTableWidgetItem(format_duration(int(session.get("idle_seconds", 0) or 0)))
+                else:
+                    active_item = QTableWidgetItem("—")
+                    idle_item = QTableWidgetItem("—")
+                active_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                idle_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.playtime_sessions_table.setItem(row, 4, active_item)
+                self.playtime_sessions_table.setItem(row, 5, idle_item)
                 self.playtime_sessions_table.setRowHeight(row, 26)
-
-        if self.playtime_notes_label is not None:
-            self.playtime_notes_label.setText(game.notes or "No notes yet.")
 
     def playtime_cover_placeholder_text(self, game: Game) -> str:
         title = escape(game.title.strip() or "Untitled Game")
         category = escape(game.category.strip() or "Uncategorized")
         return (
-            "<div align='center' style='padding:6px;'>"
+            "<div align='center' style='padding:6px; color:rgba(235,240,246,0.90);'>"
             f"<div style='font-size:14px; font-weight:700;'>{title}</div>"
-            f"<div style='font-size:11px; font-weight:400; margin-top:8px;'>{category}</div>"
+            f"<div style='font-size:11px; font-weight:400; margin-top:8px; color:rgba(220,227,235,0.72);'>{category}</div>"
             "</div>"
         )
 
     def refresh_focused_playtime_charts(self, game: Game, session_rows: list[tuple[Game, dict]]) -> None:
         current_year = datetime.now().year
         monthly_totals = {month: 0 for month in range(1, 13)}
+        all_month_totals: dict[datetime, int] = {}
         activity_weeks: set[datetime] = set()
         activity_months: set[datetime] = set()
         for _game, session in session_rows:
             started_at = self.parse_session_time(session.get("started_at", ""))
             if started_at is not None and started_at.year == current_year:
                 monthly_totals[started_at.month] += int(session.get("duration_seconds", 0))
+            if started_at is not None:
+                month_key = started_at.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                all_month_totals[month_key] = all_month_totals.get(month_key, 0) + int(session.get("duration_seconds", 0))
             activity_weeks.update(self.session_activity_weeks(session))
             activity_months.update(self.session_activity_months(session))
 
@@ -3075,28 +3588,55 @@ class MainWindow(QMainWindow):
 
         if self.playtime_line_chart is not None:
             if self.playtime_line_mode() == "Daily":
-                month_label = month_start.strftime("%B %Y")
-                if self.playtime_line_context_label is not None:
-                    self.playtime_line_context_label.setText("Daily")
-                self.playtime_line_chart.set_empty_message(f"No sessions recorded for {month_label}")
-                day_totals = self.monthly_activity_heatmap_data(session_rows, month_start)
-                days_in_month = (self.next_month_start(month_start) - month_start).days
-                self.playtime_line_chart.set_data(
-                    [
-                        (str(day), day_totals.get(day, 0))
-                        for day in range(1, days_in_month + 1)
+                if self.playtime_line_custom_active and self.playtime_line_custom_range is not None:
+                    range_start, range_last_day = self.playtime_line_custom_range
+                    range_end = range_last_day + timedelta(days=1)
+                    range_label = f"{range_start:%b %d} – {range_last_day:%b %d, %Y}"
+                    day_totals: dict[datetime, int] = {}
+                    for _game, session in session_rows:
+                        started_at = self.parse_session_time(session.get("started_at", ""))
+                        if started_at is None:
+                            continue
+                        duration_seconds = int(session.get("duration_seconds", 0))
+                        ended_at = self.parse_session_time(session.get("ended_at", ""))
+                        if ended_at is None:
+                            ended_at = started_at + timedelta(seconds=duration_seconds)
+                        cursor = max(started_at, range_start)
+                        clipped_end = min(ended_at, range_end)
+                        while cursor < clipped_end:
+                            next_day = (cursor + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                            segment_end = min(clipped_end, next_day)
+                            day_key = cursor.replace(hour=0, minute=0, second=0, microsecond=0)
+                            day_totals[day_key] = day_totals.get(day_key, 0) + max(0, int((segment_end - cursor).total_seconds()))
+                            cursor = segment_end
+                    day_count = max(1, (range_last_day - range_start).days + 1)
+                    chart_data = [
+                        ((range_start + timedelta(days=offset)).strftime("%Y-%m-%d"), day_totals.get(range_start + timedelta(days=offset), 0))
+                        for offset in range(day_count)
                     ]
-                )
+                    self.playtime_line_chart.set_daily_mode(True)
+                    self.playtime_line_chart.set_empty_message(f"No sessions recorded for {range_label}")
+                    self.playtime_line_chart.set_data(chart_data)
+                else:
+                    month_label = month_start.strftime("%B %Y")
+                    self.playtime_line_chart.set_daily_mode(True, month_start.strftime("%b"))
+                    self.playtime_line_chart.set_empty_message(f"No sessions recorded for {month_label}")
+                    day_totals = self.monthly_activity_heatmap_data(session_rows, month_start)
+                    days_in_month = (self.next_month_start(month_start) - month_start).days
+                    self.playtime_line_chart.set_data(
+                        [(str(day), day_totals.get(day, 0)) for day in range(1, days_in_month + 1)]
+                    )
             else:
-                if self.playtime_line_context_label is not None:
-                    self.playtime_line_context_label.setText(f"Monthly - {current_year}")
-                self.playtime_line_chart.set_empty_message(f"No playtime recorded in {current_year}")
-                self.playtime_line_chart.set_data(
-                    [
-                        (datetime(current_year, month, 1).strftime("%b"), seconds)
-                        for month, seconds in monthly_totals.items()
-                    ]
-                )
+                self.playtime_line_chart.set_daily_mode(False)
+                if self.playtime_line_year_value == "all":
+                    all_month_rows = sorted(all_month_totals.items())
+                    self.playtime_line_chart.set_empty_message("No playtime recorded yet")
+                    self.playtime_line_chart.set_data([(period.strftime("%b '%y"), seconds) for period, seconds in all_month_rows])
+                else:
+                    self.playtime_line_chart.set_empty_message(f"No playtime recorded in {current_year}")
+                    self.playtime_line_chart.set_data(
+                        [(datetime(current_year, month, 1).strftime("%b"), seconds) for month, seconds in monthly_totals.items()]
+                    )
 
         month_rows = [
             (datetime(current_year, month, 1).strftime("%b"), seconds)
@@ -3165,13 +3705,22 @@ class MainWindow(QMainWindow):
         if refresh and self.active_library_filter == "playtime":
             self.refresh_playtime_page()
 
-    def set_tracking_active(self, game: Game) -> None:
+    def set_tracking_active(self, game: Game, process_id: int, started_at: datetime) -> None:
         self.active_tracking_games[id(game)] = game
+        self.playtime_tracking_live[id(game)] = {
+            "game": game,
+            "process_id": process_id,
+            "started_at": started_at,
+            "foreground": True,
+            "elapsed_seconds": 0,
+            "active_seconds": 0,
+        }
         self.focus_playtime_game(game)
         self.update_tracking_status()
 
     def clear_tracking_active(self, game: Game) -> None:
         self.active_tracking_games.pop(id(game), None)
+        self.playtime_tracking_live.pop(id(game), None)
         self.update_tracking_status()
 
     def start_tracking_checkpoint(self, game: Game, started_at: datetime) -> None:
@@ -3309,35 +3858,112 @@ class MainWindow(QMainWindow):
 
         QMessageBox.information(self, "Playtime Recovered", message)
 
+    def update_playtime_tracking_state(
+        self,
+        game: Game,
+        is_foreground: bool,
+        elapsed_seconds: int,
+        active_seconds: int,
+    ) -> None:
+        live = self.playtime_tracking_live.get(id(game))
+        if live is None:
+            return
+        live["foreground"] = is_foreground
+        live["elapsed_seconds"] = max(0, elapsed_seconds)
+        live["active_seconds"] = max(0, active_seconds)
+        self.refresh_playtime_tracking_cards()
+
+    def refresh_playtime_tracking_cards(self) -> None:
+        if not self.playtime_tracking_state_labels:
+            return
+
+        game = self.playtime_focus_game
+        live = self.playtime_tracking_live.get(id(game)) if game is not None else None
+        sessions = list(game.play_sessions or []) if game is not None else []
+        last_session = max(
+            sessions,
+            key=lambda session: session.get("ended_at") or session.get("started_at", ""),
+            default=None,
+        )
+        total_sessions = len(sessions)
+        if live is None:
+            self._set_tracking_state_card(
+                "not_running",
+                badge="● Not Running",
+                primary="No Active Session",
+                description="🎮  Launch the game to start tracking playtime",
+                footer=(
+                    f"Last session: {format_duration(int(last_session.get('duration_seconds', 0) or 0))} "
+                    f"({format_short_date(last_session.get('ended_at') or last_session.get('started_at', ''))})"
+                    if last_session
+                    else "No previous session"
+                ) + f"  •  Total sessions: {total_sessions}",
+            )
+            return
+
+        is_foreground = bool(live.get("foreground", False))
+        elapsed = int(live.get("elapsed_seconds", 0) or 0)
+        active = min(elapsed, int(live.get("active_seconds", 0) or 0))
+        idle = max(0, elapsed - active)
+        if is_foreground:
+            self._set_tracking_state_card(
+                "active",
+                badge="● Active Playing",
+                primary=self.format_tracking_duration(active),
+                description="◉  Window focused • Actively playing & tracking",
+                footer=(
+                    f"Total session time: {format_duration(elapsed)}  |  "
+                    f"Idle time: {format_duration(idle)}"
+                ),
+            )
+        else:
+            self._set_tracking_state_card(
+                "idle",
+                badge="● Idle (Minimized)",
+                primary=self.format_tracking_duration(idle),
+                description="◷  Game minimized or AFK • Tracking idle time",
+                footer=(
+                    f"Total session time: {format_duration(elapsed)}  |  "
+                    f"Active session: {format_duration(active)}"
+                ),
+            )
+
+    @staticmethod
+    def format_tracking_duration(seconds: int) -> str:
+        seconds = max(0, int(seconds))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours}h {minutes:02d}m {seconds:02d}s"
+        if minutes:
+            return f"{minutes}m {seconds:02d}s"
+        return f"{seconds}s"
+
+    def _set_tracking_state_card(
+        self,
+        state: str,
+        *,
+        badge: str,
+        primary: str,
+        description: str,
+        footer: str,
+    ) -> None:
+        if self.playtime_tracking_card is not None:
+            self.playtime_tracking_card.setProperty("state", state)
+            self.playtime_tracking_card.style().unpolish(self.playtime_tracking_card)
+            self.playtime_tracking_card.style().polish(self.playtime_tracking_card)
+        for key, value in (("badge", badge), ("primary", primary), ("description", description), ("footer", footer)):
+            label = self.playtime_tracking_state_labels.get(key)
+            if label is not None:
+                label.setText(value)
+                if key in {"badge", "description"}:
+                    label.setProperty("state", state)
+                    label.style().unpolish(label)
+                    label.style().polish(label)
+
     def update_tracking_status(self) -> None:
-        if (
-            self.tracking_dot_label is None
-            or self.tracking_icon_label is None
-            or self.tracking_text_label is None
-        ):
-            return
-
-        active_games = list(self.active_tracking_games.values())
-        is_active = bool(active_games)
-        self.update_tray_tracking_icon(is_active)
-        self.tracking_dot_label.setProperty("active", is_active)
-        self.tracking_dot_label.style().unpolish(self.tracking_dot_label)
-        self.tracking_dot_label.style().polish(self.tracking_dot_label)
-
-        if not is_active:
-            self.tracking_icon_label.clear()
-            self.tracking_icon_label.setVisible(False)
-            self.tracking_text_label.setText("Idle")
-            self.tracking_text_label.setToolTip("No game is currently being tracked.")
-            return
-
-        game = active_games[0]
-        icon = executable_icon(game.executable, game.icon_path)
-        self.tracking_icon_label.setVisible(not icon.isNull())
-        self.tracking_icon_label.setPixmap(icon.pixmap(14, 14) if not icon.isNull() else QIcon().pixmap(14, 14))
-        suffix = f" + {len(active_games) - 1} more" if len(active_games) > 1 else ""
-        self.tracking_text_label.setText(f"Active: {game.title}{suffix}")
-        self.tracking_text_label.setToolTip(self.tracking_text_label.text())
+        self.update_tray_tracking_icon(bool(self.active_tracking_games))
+        self.refresh_playtime_tracking_cards()
 
     def open_playtime_top_game(self, item: QTableWidgetItem) -> None:
         row = item.row()
@@ -3659,21 +4285,38 @@ class MainWindow(QMainWindow):
             return
 
         if self.playtime_line_mode() == "Daily":
-            if self.playtime_heatmap_selected_month is None:
+            if str(label).isdigit():
+                try:
+                    day = int(label)
+                except ValueError:
+                    return
+                self.open_playtime_monthly_activity_details(day)
                 return
             try:
-                day = int(label)
+                interval_start = datetime.strptime(label, "%Y-%m-%d")
             except ValueError:
                 return
-            self.open_playtime_monthly_activity_details(day)
+            interval_end = interval_start + timedelta(days=1)
+            rows = self.sessions_overlapping_interval(
+                self.focused_playtime_session_rows(),
+                interval_start,
+                interval_end,
+            )
+            self.show_activity_session_details(
+                f"{self.playtime_focus_game.title} - {interval_start:%B %d, %Y}",
+                "All sessions recorded on this date",
+                rows,
+            )
             return
 
         try:
-            month_number = datetime.strptime(label, "%b").month
+            month_start = datetime.strptime(label, "%b '%y")
         except ValueError:
-            return
-
-        month_start = datetime(datetime.now().year, month_number, 1)
+            try:
+                month_number = datetime.strptime(label, "%b").month
+            except ValueError:
+                return
+            month_start = datetime(datetime.now().year, month_number, 1)
         month_end = self.next_month_start(month_start)
         rows = self.sessions_overlapping_interval(
             self.focused_playtime_session_rows(),
@@ -3822,8 +4465,10 @@ class MainWindow(QMainWindow):
             if not archived_game_matches(game, archived_game):
                 continue
 
+            old_status = archived_game.get("status", DEFAULT_GAME_STATUS)
             archived_game["status"] = status
             save_archived_games(archived_games)
+            self.log_game_status_change(game.title, old_status, status)
             self.invalidate_playtime_source_cache()
             self.statistics_dirty = True
             self.refresh_statistics_page(force=True)
@@ -4005,6 +4650,10 @@ class MainWindow(QMainWindow):
         playtime_games = snapshot["playtime_games"]
         sessions = snapshot["sessions"]
         status_total_games = snapshot["status_total_games"]
+        if self.statistics_status_total_label is not None:
+            self.statistics_status_total_label.setText(
+                f"{status_total_games} Game{'s' if status_total_games != 1 else ''} total"
+            )
 
         if self.statistics_total_games_label is not None:
             self.statistics_total_games_label.setText(str(snapshot["total_games"]))
@@ -4106,6 +4755,7 @@ class MainWindow(QMainWindow):
                 count_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 percent_item = QTableWidgetItem(f"{percent:.1f}%")
                 percent_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                percent_item.setForeground(QColor(theme_tokens(self.settings)["text_muted"]))
                 self.statistics_status_table.setItem(row, 0, status_item)
                 self.statistics_status_table.setItem(row, 1, count_item)
                 self.statistics_status_table.setItem(row, 2, percent_item)
@@ -4160,8 +4810,8 @@ class MainWindow(QMainWindow):
 
         self.active_category = None
         self.active_library_filter = "all"
-        if self.sort_combo is not None and self.sort_combo.currentText() != "Name (A-Z)":
-            self.sort_combo.setCurrentText("Name (A-Z)")
+        if self.sort_mode != "Name" or self.sort_directions["Name"]:
+            self.set_sort_mode("Name (A-Z)")
         else:
             self.refresh_library_view()
 
@@ -4217,13 +4867,39 @@ class MainWindow(QMainWindow):
             self.set_backup_health_icon(health)
         if self.backup_data_folder_label is not None:
             self.backup_data_folder_label.setText(str(DATA_DIR))
+            self.backup_data_folder_label.setToolTip(str(DATA_DIR))
         if self.backup_library_path_label is not None:
             self.backup_library_path_label.setText(str(LIBRARY_FILE))
         if self.backup_archive_path_label is not None:
             archive_status = str(ARCHIVE_FILE) if ARCHIVE_FILE.exists() else f"{ARCHIVE_FILE} (not created yet)"
             self.backup_archive_path_label.setText(archive_status)
         if self.backup_last_path_label is not None:
-            self.backup_last_path_label.setText(self.settings.get("last_backup_path", "") or "No backup exported yet.")
+            backup_path = self.last_backup_path()
+            if backup_path is not None and backup_path.exists():
+                backup_time = self.settings.get("last_backup_at", "")
+                try:
+                    timestamp = datetime.fromisoformat(backup_time).strftime("%b %d, %I:%M %p")
+                except ValueError:
+                    timestamp = ""
+                summary = f"{backup_path.name} ({timestamp})" if timestamp else backup_path.name
+                self.backup_last_path_label.setText(summary)
+                self.backup_last_path_label.setToolTip(str(backup_path))
+            else:
+                self.backup_last_path_label.setText("No backup yet")
+                self.backup_last_path_label.setToolTip("No backup file has been created yet.")
+        if self.backup_integrity_label is not None:
+            try:
+                if LIBRARY_FILE.exists():
+                    local_games = json.loads(LIBRARY_FILE.read_text(encoding="utf-8"))
+                    if not isinstance(local_games, list) or any(not isinstance(game, dict) for game in local_games):
+                        raise ValueError("The library file has an unexpected structure.")
+                self.backup_integrity_label.setText("●  OK")
+                self.backup_integrity_label.setProperty("state", "ok")
+            except (OSError, UnicodeError, ValueError):
+                self.backup_integrity_label.setText("●  Check needed")
+                self.backup_integrity_label.setProperty("state", "error")
+            self.backup_integrity_label.style().unpolish(self.backup_integrity_label)
+            self.backup_integrity_label.style().polish(self.backup_integrity_label)
         self.refresh_backup_history_table()
         self.refresh_backup_protected_games_table()
 
@@ -4390,6 +5066,10 @@ class MainWindow(QMainWindow):
 
             archived_game.update(changes)
             save_archived_games(archived_games)
+            if "status" in changes:
+                self.log_game_status_change(original_game.title, original_game.status, changes["status"])
+            else:
+                self.log_activity(f"Updated archive record for {original_game.title}", "✎")
             self.after_archive_records_changed()
             return True
 
@@ -4428,6 +5108,7 @@ class MainWindow(QMainWindow):
 
         save_archived_games(remaining_games)
         self.after_archive_records_changed()
+        self.log_activity(f"Removed archive record for {game.title}", "−")
         return True
 
     def merge_archive_record_to_library(self, record: dict) -> bool:
@@ -4507,6 +5188,8 @@ class MainWindow(QMainWindow):
 
         sessions_added = stats.get("sessions_added", 0)
         sessions_skipped = stats.get("sessions_skipped", 0)
+        if sessions_added or before_playtime != after_playtime or before_launches != after_launches:
+            self.log_activity(f"Merged archived play history into {merged_game.title}", "↶")
         if sessions_added == 0 and before_playtime == after_playtime and before_launches == after_launches:
             summary = (
                 f"Archive record checked for '{merged_game.title}'.\n\n"
@@ -4708,12 +5391,16 @@ class MainWindow(QMainWindow):
         if self.backup_history_table is None:
             return
 
-        history = load_backup_history()[:10]
+        history = sorted(
+            load_backup_history(),
+            key=lambda entry: str(entry.get("time", "")),
+            reverse=True,
+        )[:3]
         table = self.backup_history_table
         table.clearSpans()
         table.setRowCount(len(history))
         for row, entry in enumerate(history):
-            date_item = QTableWidgetItem(self.format_backup_timestamp(entry.get("time", "")))
+            date_item = QTableWidgetItem(self.format_backup_activity_timestamp(entry.get("time", "")))
             action_item = QTableWidgetItem(entry.get("action", "Backup Action"))
             status_item = QTableWidgetItem(entry.get("status", "Success"))
             target = entry.get("target", "")
@@ -4740,6 +5427,14 @@ class MainWindow(QMainWindow):
             empty_item.setFlags(empty_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             table.setItem(0, 0, empty_item)
             table.setSpan(0, 0, 1, 3)
+
+    def format_backup_activity_timestamp(self, value: str) -> str:
+        if not value:
+            return "—"
+        try:
+            return datetime.fromisoformat(value).strftime("%b %d, %I:%M %p")
+        except ValueError:
+            return value
 
     def backup_history_entry_for_row(self, row: int) -> dict | None:
         if self.backup_history_table is None or row < 0:
@@ -4968,6 +5663,13 @@ class MainWindow(QMainWindow):
         except OSError as error:
             QMessageBox.critical(self, "Open Data Folder", f"Could not open data folder:\n{error}")
 
+    def open_backups_folder(self) -> None:
+        try:
+            BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen(["explorer", str(BACKUPS_DIR)])
+        except OSError as error:
+            QMessageBox.critical(self, "Open Backups Folder", f"Could not open backups folder:\n{error}")
+
     def reload_library_from_backup_page(self) -> None:
         self.reload_library()
         self.refresh_backup_page()
@@ -4999,6 +5701,7 @@ class MainWindow(QMainWindow):
         self.record_backup_metadata(destination_path)
         add_backup_history("Export Backup", str(destination_path))
         self.refresh_backup_page()
+        self.log_activity("Exported full library backup", "⬇")
         QMessageBox.information(self, "Export Backup", f"Backup exported:\n{destination_path}")
 
     def create_restore_point(self, show_message: bool = True) -> Path | None:
@@ -5016,6 +5719,7 @@ class MainWindow(QMainWindow):
         self.record_backup_metadata(destination_path)
         add_backup_history("Create Restore Point", str(destination_path))
         self.refresh_backup_page()
+        self.log_activity("Created restore point", "↶")
         if show_message:
             QMessageBox.information(
                 self,
@@ -5069,6 +5773,7 @@ class MainWindow(QMainWindow):
 
         add_backup_history(f"Backup Game: {self.selected_game.title}", str(destination_path))
         self.refresh_backup_page()
+        self.log_activity(f"Backed up {self.selected_game.title}", "⬇")
         QMessageBox.information(
             self,
             "Backup Game",
@@ -5084,18 +5789,21 @@ class MainWindow(QMainWindow):
             cleaned = cleaned.replace("--", "-")
         return cleaned or "game"
 
-    def restore_game_backup_from_file(self) -> None:
-        source, _ = QFileDialog.getOpenFileName(
-            self,
-            "Restore Selected Games",
-            str(Path.home()),
-            "Zip Files (*.zip);;All Files (*.*)",
-        )
-        if not source:
-            return
+    def restore_game_backup_from_file(self, source_path: Path | None = None) -> None:
+        if source_path is None:
+            source, _ = QFileDialog.getOpenFileName(
+                self,
+                "Restore Selected Games",
+                str(Path.home()),
+                "Zip Files (*.zip);;All Files (*.*)",
+            )
+            if not source:
+                return
+            source_path = Path(source)
+        source = str(source_path)
 
         try:
-            preview = backup_game_preview(Path(source), self.games)
+            preview = backup_game_preview(source_path, self.games)
         except (OSError, ValueError) as error:
             add_backup_history("Read Restore Backup", str(source), "Failed", str(error))
             self.refresh_backup_page()
@@ -5121,7 +5829,7 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            result = restore_game_backup(Path(source), self.games, options)
+            result = restore_game_backup(source_path, self.games, options)
         except (OSError, ValueError) as error:
             add_backup_history("Restore Selected Games", str(source), "Failed", str(error))
             self.refresh_backup_page()
@@ -5132,6 +5840,8 @@ class MainWindow(QMainWindow):
         add_backup_history("Restore Selected Games", str(source))
         self.reload_library()
         self.refresh_backup_page()
+        restored_count = result.get("summary", {}).get("total", len(selected_games))
+        self.log_activity(f"Restored backup for {restored_count} game(s)", "↶")
         QMessageBox.information(
             self,
             "Restore Selected Games",
@@ -5345,19 +6055,18 @@ class MainWindow(QMainWindow):
             f"Executable path restored: {executable_text}"
         )
 
-    def confirm_library_import_preview(self, summary: dict, merge: bool) -> bool:
+    def confirm_library_import_preview(self, summary: dict, merge: bool, backup_path: Path) -> bool:
         dialog = QDialog(self)
-        dialog.setWindowTitle("Import Full Library Preview")
-        dialog.setMinimumSize(620, 420)
+        dialog.setWindowTitle("Import Backup Preview")
+        dialog.setFixedSize(480, 540)
 
-        title = QLabel("Import Full Library Preview")
+        title = QLabel("Import Backup Preview")
         title.setObjectName("emptyTitle")
-        mode_text = "Merge with current library" if merge else "Overwrite current library"
-        description = QLabel(
-            f"Mode: {mode_text}. Review what this backup contains before importing."
-        )
+        description = QLabel("Review backup contents before proceeding.")
         description.setObjectName("emptyDescription")
         description.setWordWrap(True)
+        mode_badge = QLabel("Mode: Merge with current library" if merge else "Mode: Overwrite current library")
+        mode_badge.setObjectName("importPreviewMode")
 
         table = QTableWidget(0, 2)
         table.setObjectName("gameList")
@@ -5365,6 +6074,7 @@ class MainWindow(QMainWindow):
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(25)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -5385,16 +6095,45 @@ class MainWindow(QMainWindow):
             ("Missing game IDs", str(summary.get("missing_game_ids", 0))),
         ]
         table.setRowCount(len(rows))
+        content_sections = {
+            "Active games": "Active Games",
+            "Archived records": "Archived Records",
+            "Cover files": "Cover Files",
+            "Save files": "Save Files",
+            "Settings": "Settings",
+            "Archived history": "Archived History",
+            "Missing game IDs": "Missing Game IDs",
+        }
         for row_index, (label, value) in enumerate(rows):
             label_item = QTableWidgetItem(label)
             value_item = QTableWidgetItem(value)
-            value_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            value_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if label in content_sections:
+                hint = "Click to view backup contents."
+                label_item.setToolTip(hint)
+                value_item.setToolTip(hint)
+                label_item.setForeground(QColor("#58b9e8"))
+            if label == "Backup status" and summary.get("valid"):
+                value_item.setForeground(QColor("#4ade80"))
             table.setItem(row_index, 0, label_item)
             table.setItem(row_index, 1, value_item)
 
-        warning = QLabel(
-            "Overwrite replaces current library data. Merge keeps current data and combines matching records."
+        def open_backup_row(row: int, _column: int) -> None:
+            label_item = table.item(row, 0)
+            if label_item is None:
+                return
+            section = content_sections.get(label_item.text())
+            if section:
+                ValidateBackupDialog.display_backup_contents(backup_path, section, dialog)
+
+        table.cellClicked.connect(open_backup_row)
+
+        warning_text = (
+            "Automatic restore point will be created before importing."
+            if not merge
+            else "Merge keeps current data and combines matching records."
         )
+        warning = QLabel(warning_text)
         warning.setObjectName("settingsNote")
         warning.setWordWrap(True)
 
@@ -5404,79 +6143,64 @@ class MainWindow(QMainWindow):
         buttons.rejected.connect(dialog.reject)
 
         layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(9)
         layout.addWidget(title)
         layout.addWidget(description)
+        layout.addWidget(mode_badge, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(table, 1)
         layout.addWidget(warning)
         layout.addWidget(buttons)
+        dialog.setStyleSheet("""
+            QDialog { background: #0d1721; color: #e5edf5; }
+            #importPreviewMode { background: #1b2a3a; color: #aab8ca; border-radius: 10px; padding: 3px 9px; }
+            #gameList { background: #111d28; border: 1px solid #263849; gridline-color: #223240; }
+            #gameList::item { padding: 3px 6px; }
+            #gameList::item:hover { background: #1b2b3a; }
+        """)
 
         return dialog.exec() == QDialog.DialogCode.Accepted
 
-    def import_library_backup(self) -> None:
-        source, _ = QFileDialog.getOpenFileName(
-            self,
-            "Import Full Library",
-            str(Path.home()),
-            "Zip Files (*.zip);;All Files (*.*)",
-        )
-        if not source:
-            return
+    def import_backup_file(self, source_path: Path | None = None) -> None:
+        if source_path is None:
+            source, _ = QFileDialog.getOpenFileName(
+                self,
+                "Import Backup",
+                str(Path.home()),
+                "Zip Files (*.zip);;All Files (*.*)",
+            )
+            if not source:
+                return
+            source_path = Path(source)
+        source = str(source_path)
 
         try:
-            preview_summary = validate_backup(Path(source))
+            preview_summary = validate_backup(source_path)
         except (OSError, ValueError) as error:
-            add_backup_history("Read Full Library Backup", str(source), "Failed", str(error))
+            add_backup_history("Read Backup", str(source), "Failed", str(error))
             self.refresh_backup_page()
-            QMessageBox.critical(self, "Import Full Library", f"Could not read backup:\n{error}")
+            QMessageBox.critical(self, "Import Backup", f"Could not read backup:\n{error}")
             return
 
         if not preview_summary.get("valid"):
-            add_backup_history("Read Full Library Backup", str(source), "Failed", "Backup is missing games.json.")
+            add_backup_history("Read Backup", str(source), "Failed", "Backup is missing games.json.")
             self.refresh_backup_page()
-            QMessageBox.warning(self, "Import Full Library", "This backup is incomplete and cannot be imported.")
+            QMessageBox.warning(self, "Import Backup", "This backup is incomplete and cannot be imported.")
             return
 
         if preview_summary.get("backup_type") == "selected_games":
-            add_backup_history(
-                "Read Full Library Backup",
-                str(source),
-                "Failed",
-                "Selected-games backup was opened with Import Full Library.",
-            )
-            self.refresh_backup_page()
-            QMessageBox.information(
-                self,
-                "Import Full Library",
-                "This backup contains selected game data, not a full library.\n\n"
-                "Use Restore Games instead.",
-            )
+            self.restore_game_backup_from_file(source_path)
             return
 
-        prompt = QMessageBox(self)
-        prompt.setWindowTitle("Import Full Library")
-        prompt.setIcon(QMessageBox.Icon.Question)
-        prompt.setText("How do you want to import this backup?")
-        prompt.setInformativeText(
-            "Merge keeps your current library and adds/combines backup data. "
-            "Overwrite replaces your current library and settings."
-        )
-        merge_button = prompt.addButton("Merge", QMessageBox.ButtonRole.AcceptRole)
-        overwrite_button = prompt.addButton("Overwrite", QMessageBox.ButtonRole.DestructiveRole)
-        prompt.addButton(QMessageBox.StandardButton.Cancel)
-        prompt.setDefaultButton(merge_button)
-        prompt.exec()
-
-        clicked_button = prompt.clickedButton()
-        if clicked_button not in {merge_button, overwrite_button}:
+        prompt = ImportLibraryChoiceDialog(self)
+        if prompt.exec() != QDialog.DialogCode.Accepted or prompt.choice is None:
             return
-        merge = clicked_button == merge_button
+        merge = prompt.choice == "merge"
 
-        if not self.confirm_library_import_preview(preview_summary, merge):
+        if not self.confirm_library_import_preview(preview_summary, merge, source_path):
             return
 
-        if clicked_button == overwrite_button:
+        if not merge:
             confirm = QMessageBox.warning(
                 self,
                 "Overwrite Backup",
@@ -5494,7 +6218,7 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            summary = import_backup(Path(source), merge=merge)
+            summary = import_backup(source_path, merge=merge)
         except (OSError, ValueError) as error:
             add_backup_history(f"Import Full Library ({'Merge' if merge else 'Overwrite'})", str(source), "Failed", str(error))
             self.refresh_backup_page()
@@ -5507,6 +6231,10 @@ class MainWindow(QMainWindow):
         self.reload_library()
         add_backup_history(f"Import Full Library ({'Merge' if merge else 'Overwrite'})", str(source))
         self.refresh_backup_page()
+        added_count = summary.get("active_added", 0)
+        updated_count = summary.get("active_updated", 0)
+        mode_text = "Merged" if merge else "Imported"
+        self.log_activity(f"{mode_text} backup · {added_count} added, {updated_count} updated", "⬆")
         QMessageBox.information(self, "Import Full Library", self.import_summary_text(summary))
         self.warn_about_missing_executables()
 
@@ -5525,12 +6253,50 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as error:
             add_backup_history("Validate Backup", str(source), "Failed", str(error))
             self.refresh_backup_page()
-            QMessageBox.critical(self, "Validate Backup", f"Could not validate backup:\n{error}")
+            self.log_activity("Backup validation failed", "!")
+            summary = self.failed_backup_validation_summary(Path(source), str(error))
+            self.show_backup_validation_dialog(Path(source), summary)
             return
 
-        add_backup_history("Validate Backup", str(source))
+        if summary.get("valid"):
+            add_backup_history("Validate Backup", str(source))
+            self.log_activity("Backup validated successfully", "✓")
+        else:
+            add_backup_history("Validate Backup", str(source), "Failed", "Backup is missing games.json.")
+            self.log_activity("Backup validation failed", "!")
         self.refresh_backup_page()
-        QMessageBox.information(self, "Validate Backup", self.validate_backup_summary_text(summary))
+        self.show_backup_validation_dialog(Path(source), summary)
+
+    def failed_backup_validation_summary(self, source: Path, error: str) -> dict:
+        try:
+            size = source.stat().st_size
+        except OSError:
+            size = 0
+        return {
+            "file": str(source),
+            "size": size,
+            "valid": False,
+            "backup_type": "unknown",
+            "active_total": 0,
+            "archived_total": 0,
+            "covers": 0,
+            "save_files": 0,
+            "has_settings": False,
+            "has_archived": False,
+            "missing_game_ids": 0,
+            "error": error,
+        }
+
+    def show_backup_validation_dialog(self, source: Path, summary: dict) -> None:
+        dialog = ValidateBackupDialog(summary, source, self)
+        dialog.finished.connect(lambda _result, active_dialog=dialog: self.stop_validation_close_warning(active_dialog))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        if summary.get("backup_type") == "selected_games":
+            self.restore_game_backup_from_file(source)
+        else:
+            self.import_backup_file(source)
 
     def last_backup_path(self) -> Path | None:
         path_text = self.settings.get("last_backup_path", "")
@@ -5544,10 +6310,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Validate Last Backup", "No backup has been exported yet.")
             return
         if not backup_path.exists():
-            QMessageBox.warning(
-                self,
-                "Validate Last Backup",
-                f"Last backup file was not found:\n{backup_path}",
+            error = f"Last backup file was not found: {backup_path}"
+            add_backup_history("Validate Last Backup", str(backup_path), "Failed", error)
+            self.refresh_backup_page()
+            self.show_backup_validation_dialog(
+                backup_path,
+                self.failed_backup_validation_summary(backup_path, error),
             )
             return
 
@@ -5556,12 +6324,18 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as error:
             add_backup_history("Validate Last Backup", str(backup_path), "Failed", str(error))
             self.refresh_backup_page()
-            QMessageBox.critical(self, "Validate Last Backup", f"Could not validate backup:\n{error}")
+            self.show_backup_validation_dialog(
+                backup_path,
+                self.failed_backup_validation_summary(backup_path, str(error)),
+            )
             return
 
-        add_backup_history("Validate Last Backup", str(backup_path))
+        if summary.get("valid"):
+            add_backup_history("Validate Last Backup", str(backup_path))
+        else:
+            add_backup_history("Validate Last Backup", str(backup_path), "Failed", "Backup is missing games.json.")
         self.refresh_backup_page()
-        QMessageBox.information(self, "Validate Last Backup", self.validate_backup_summary_text(summary))
+        self.show_backup_validation_dialog(backup_path, summary)
 
     def open_last_backup_folder(self) -> None:
         backup_path = self.last_backup_path()
@@ -5714,18 +6488,7 @@ class MainWindow(QMainWindow):
 
     def select_game(self, game: Game) -> None:
         self.selected_game = game
-        self.update_favorite_button()
         self.update_details_panel()
-        if self.favorite_button is not None:
-            self.favorite_button.setEnabled(True)
-        if self.details_button is not None:
-            self.details_button.setEnabled(True)
-        if self.edit_button is not None:
-            self.edit_button.setEnabled(True)
-        if self.locate_exe_button is not None:
-            self.locate_exe_button.setEnabled(True)
-        if self.remove_button is not None:
-            self.remove_button.setEnabled(True)
         if self.launch_button is not None:
             self.launch_button.setEnabled(bool(game.executable))
 
@@ -5769,11 +6532,14 @@ class MainWindow(QMainWindow):
         status_actions = {}
         for status in GAME_STATUS_OPTIONS:
             action = status_menu.addAction(f"{GAME_STATUS_EMOJI.get(status, '•')}  {status}")
-            action.setIcon(color_dot_icon(GAME_STATUS_COLORS[status]))
             status_actions[status] = action
         for status, action in status_actions.items():
             action.setCheckable(True)
-            action.setChecked(game.status == status)
+            is_current_status = game.status == status
+            action.setChecked(is_current_status)
+            action_font = QFont(action.font())
+            action_font.setBold(is_current_status)
+            action.setFont(action_font)
 
         favorite_action = menu.addAction("❤️  Add Favorite")
 
@@ -5850,6 +6616,7 @@ class MainWindow(QMainWindow):
         self.selected_game.notes = dialog.notes()
         save_games(self.games)
         self.update_details_panel()
+        self.log_activity(f"Updated notes for {self.selected_game.title}", "✎")
 
     def add_manual_playtime_adjustment(self) -> None:
         if self.selected_game is None:
@@ -5894,6 +6661,10 @@ class MainWindow(QMainWindow):
             self.refresh_playtime_page()
         if self.active_library_filter == "statistics":
             self.refresh_statistics_page(force=True)
+        self.log_activity(
+            f"Added {format_duration(duration_seconds)} playtime to {self.selected_game.title}",
+            "◷",
+        )
         QMessageBox.information(
             self,
             "Manual Playtime",
@@ -5904,7 +6675,9 @@ class MainWindow(QMainWindow):
         if self.selected_game is None or status not in GAME_STATUS_OPTIONS:
             return
 
+        old_status = self.selected_game.status
         self.selected_game.status = status
+        self.log_game_status_change(self.selected_game.title, old_status, status)
         self.mark_statistics_dirty()
         save_games(self.games)
         self.update_details_panel()
@@ -5922,12 +6695,12 @@ class MainWindow(QMainWindow):
         self.games.append(new_game)
         self.invalidate_playtime_source_cache()
         save_games(self.games)
+        self.log_activity(f"Added {new_game.title} to the library", "+")
         self.rebuild_category_rows()
         self.search_text = ""
         if self.search_input is not None:
             self.search_input.clear()
-        if self.sort_combo is not None:
-            self.sort_combo.setCurrentText("Recently Added")
+        self.set_sort_mode("Recently Added")
         self.set_library_filter("installed")
 
     def unhide_category(self, category: str) -> None:
@@ -5941,7 +6714,17 @@ class MainWindow(QMainWindow):
 
     def open_settings_dialog(self) -> None:
         dialog = SettingsDialog(self.settings, self)
+        original_settings = self.settings.copy()
+
+        def preview_card_spacing(column_spacing: int, row_spacing: int) -> None:
+            self.settings["card_column_spacing"] = column_spacing
+            self.settings["card_row_spacing"] = row_spacing
+            self.apply_card_settings()
+
+        dialog.card_spacing_preview.connect(preview_card_spacing)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            self.settings = original_settings
+            self.apply_card_settings()
             return
 
         if dialog.imported_backup:
@@ -5951,6 +6734,15 @@ class MainWindow(QMainWindow):
             save_settings(self.settings)
         HoverButton.animations_enabled = self.settings.get("show_animations", True)
         SmoothScrollArea.set_smooth_scrolling_enabled(self.settings.get("smooth_scrolling", False))
+        self.activity_log_animation_enabled = bool(self.settings.get("animate_activity_log", True))
+        if not self.activity_log_animation_enabled:
+            if self.activity_log_animation is not None:
+                self.activity_log_animation.stop()
+                self.activity_log_animation.deleteLater()
+                self.activity_log_animation = None
+            if self.recent_activity_label is not None:
+                self.recent_activity_label.move(0, 0)
+            self.activity_log_dismissing = False
         self.apply_appearance_settings()
 
         if dialog.should_reload_library:
@@ -5975,6 +6767,7 @@ class MainWindow(QMainWindow):
                 theme_tokens(self.settings)["text_muted"],
                 theme_tokens(self.settings)["panel_bg"],
             )
+            self.statistics_status_chart.set_segment_separator_color(theme_tokens(self.settings)["panel_bg"])
         if self.statistics_category_chart is not None:
             self.statistics_category_chart.set_text_colors(
                 theme_tokens(self.settings)["text"],
@@ -6136,6 +6929,12 @@ class MainWindow(QMainWindow):
             app.quit()
 
     def closeEvent(self, event) -> None:
+        validation_dialog = self.findChild(ValidateBackupDialog)
+        if validation_dialog is not None and validation_dialog.isVisible():
+            event.ignore()
+            self.warn_validation_dialog_open(validation_dialog)
+            validation_dialog.raise_()
+            return
         if self.active_tracking_games and not self.force_quit_requested:
             action = self.tracking_close_action()
             if action == "minimize":
@@ -6148,6 +6947,56 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         super().closeEvent(event)
+
+    def warn_validation_dialog_open(self, dialog: ValidateBackupDialog) -> None:
+        dialog.start_warning_flash()
+        if not hasattr(self, "validation_warning_sound_timer"):
+            self.validation_warning_sound_timer = QTimer(self)
+            self.validation_warning_sound_timer.setInterval(1600)
+            self.validation_warning_sound_timer.timeout.connect(self.play_validation_warning_sound)
+        self.play_validation_warning_sound()
+        if not self.validation_warning_sound_timer.isActive():
+            self.validation_warning_sound_timer.start()
+
+        if sys.platform == "win32":
+            class FlashWindowInfo(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("hwnd", wintypes.HWND),
+                    ("dwFlags", wintypes.DWORD),
+                    ("uCount", wintypes.UINT),
+                    ("dwTimeout", wintypes.DWORD),
+                ]
+
+            try:
+                flash = FlashWindowInfo(
+                    ctypes.sizeof(FlashWindowInfo),
+                    wintypes.HWND(int(self.winId())),
+                    0x00000002 | 0x0000000C,  # Flash the taskbar entry until the app returns to foreground.
+                    0,
+                    0,
+                )
+                ctypes.windll.user32.FlashWindowEx(ctypes.byref(flash))
+            except (AttributeError, OSError, TypeError, ValueError):
+                QApplication.alert(self, 0)
+            return
+
+        QApplication.alert(self, 0)
+
+    def play_validation_warning_sound(self) -> None:
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.user32.MessageBeep(0x00000030)  # MB_ICONWARNING
+                return
+            except (AttributeError, OSError):
+                pass
+        QApplication.beep()
+
+    def stop_validation_close_warning(self, dialog: ValidateBackupDialog) -> None:
+        timer = getattr(self, "validation_warning_sound_timer", None)
+        if timer is not None:
+            timer.stop()
+        dialog.stop_warning_flash()
 
     def active_tracking_summary(self) -> str:
         active_games = list(self.active_tracking_games.values())
@@ -6227,10 +7076,11 @@ class MainWindow(QMainWindow):
         GameCard.set_show_ratings(self.settings.get("show_card_ratings", False))
         GameCard.animations_enabled = self.settings.get("show_animations", True)
         GameCard.hover_scale_enabled = self.settings.get("show_card_hover_scale", True)
+        GameCard.hover_outline_enabled = self.settings.get("show_card_hover_outline", True)
         if not GameCard.hover_scale_enabled:
             for card in self.findChildren(GameCard):
                 card.clear_card_scale()
-        if not GameCard.animations_enabled:
+        if not GameCard.hover_outline_enabled:
             for card in self.findChildren(GameCard):
                 card.hover_animation.stop()
                 card.hoverProgress = 0.0
@@ -6238,6 +7088,8 @@ class MainWindow(QMainWindow):
             int(self.settings.get("card_column_spacing", 26)),
             int(self.settings.get("card_row_spacing", 34)),
         )
+        for grid in self.findChildren(GameGrid):
+            grid.apply_spacing()
 
     def reload_library(self) -> None:
         self.games = load_games()
@@ -6252,12 +7104,17 @@ class MainWindow(QMainWindow):
             return
 
         selected_index = self.games.index(self.selected_game)
+        old_status = self.selected_game.status
         dialog = GameDialog(self, self.selected_game, categories=self.category_options())
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
         updated_game = dialog.game()
         updated_game.category = self.canonical_category(updated_game.category)
+        if old_status != updated_game.status:
+            self.log_game_status_change(updated_game.title, old_status, updated_game.status)
+        else:
+            self.log_activity(f"Updated game details for {updated_game.title}", "✎")
         self.unhide_category(updated_game.category)
         self.games[selected_index] = updated_game
         self.selected_game = updated_game
@@ -6287,6 +7144,7 @@ class MainWindow(QMainWindow):
             return
 
         archive_removed_game(self.selected_game)
+        removed_title = self.selected_game.title
         self.games.remove(self.selected_game)
         self.selected_game = None
         self.invalidate_playtime_source_cache()
@@ -6294,6 +7152,7 @@ class MainWindow(QMainWindow):
         self.rebuild_category_rows()
         self.refresh_library_view()
         self.clear_selection()
+        self.log_activity(f"Removed {removed_title} from the library", "−")
 
     def archive_selected_game(self) -> None:
         if self.selected_game is None:
@@ -6322,24 +7181,13 @@ class MainWindow(QMainWindow):
         self.refresh_library_view()
         self.clear_selection()
         self.after_archive_records_changed()
+        self.log_activity(f"Archived {game.title}", "▣")
 
     def clear_selection(self) -> None:
         self.selected_game = None
         self.update_details_panel()
         if self.game_list is not None:
             self.game_list.clearSelection()
-        if self.favorite_button is not None:
-            self.favorite_button.setEnabled(False)
-            self.favorite_button.setIcon(self.favorite_state_icon(False))
-            self.favorite_button.setToolTip("Add favorite")
-        if self.details_button is not None:
-            self.details_button.setEnabled(False)
-        if self.edit_button is not None:
-            self.edit_button.setEnabled(False)
-        if self.locate_exe_button is not None:
-            self.locate_exe_button.setEnabled(False)
-        if self.remove_button is not None:
-            self.remove_button.setEnabled(False)
         if self.launch_button is not None:
             self.launch_button.setEnabled(False)
 
@@ -6490,6 +7338,7 @@ class MainWindow(QMainWindow):
         save_games(self.games)
         self.refresh_library_view()
         self.select_game(self.selected_game)
+        self.log_activity(f"Updated cover for {self.selected_game.title}", "▧")
 
     def open_selected_game_cover(self) -> None:
         if self.selected_game is None:
@@ -6523,6 +7372,7 @@ class MainWindow(QMainWindow):
         save_games(self.games)
         self.refresh_library_view()
         self.select_game(self.selected_game)
+        self.log_activity(f"Removed cover from {self.selected_game.title}", "▧")
 
     def clear_selected_game_playtime(self) -> None:
         if self.selected_game is None:
@@ -6539,6 +7389,8 @@ class MainWindow(QMainWindow):
             return
 
         self.selected_game.total_play_seconds = 0
+        self.selected_game.active_play_seconds = 0
+        self.selected_game.idle_play_seconds = 0
         self.selected_game.launch_count = 0
         self.selected_game.play_sessions = []
         self.invalidate_playtime_source_cache()
@@ -6547,17 +7399,7 @@ class MainWindow(QMainWindow):
         self.refresh_library_view()
         if self.selected_game in self.filtered_games():
             self.select_game(self.selected_game)
-
-    def update_favorite_button(self) -> None:
-        if self.favorite_button is None or self.selected_game is None:
-            return
-
-        if self.selected_game.favorite:
-            self.favorite_button.setIcon(self.favorite_state_icon(True))
-            self.favorite_button.setToolTip("Remove favorite")
-        else:
-            self.favorite_button.setIcon(self.favorite_state_icon(False))
-            self.favorite_button.setToolTip("Add favorite")
+        self.log_activity(f"Cleared playtime data for {self.selected_game.title}", "◷")
 
     def update_details_panel(self) -> None:
         if self.selected_game is None:
@@ -6566,7 +7408,7 @@ class MainWindow(QMainWindow):
             if self.details_category_label is not None:
                 self.details_category_label.setText("Category: -")
             if self.details_status_label is not None:
-                self.details_status_label.set_status(None)
+                self.details_status_label.setText("Status: -")
             if self.details_rating_label is not None:
                 self.details_rating_label.setText("My Rating: -")
                 self.details_rating_label.setStyleSheet(f"color: {rating_color(0)}; font-weight: 800;")
@@ -6595,7 +7437,7 @@ class MainWindow(QMainWindow):
             self.details_category_label.setText(f"Category: {game.category}")
         if self.details_status_label is not None:
             status = game.status if game.status in GAME_STATUS_OPTIONS else DEFAULT_GAME_STATUS
-            self.details_status_label.set_status(status)
+            self.details_status_label.setText(f"Status: {status}")
         if self.details_rating_label is not None:
             self.details_rating_label.setText(f"My Rating: {format_rating_value(game.rating)}")
             self.details_rating_label.setStyleSheet(
@@ -6611,7 +7453,7 @@ class MainWindow(QMainWindow):
                 f"Playtime: {format_duration(game.total_play_seconds)}"
             )
         if self.details_launches_label is not None:
-            self.details_launches_label.setText(f"Launches: {game.launch_count}")
+            self.details_launches_label.setText(f"Games played: {game.launch_count}")
         if self.details_average_label is not None:
             average_seconds = game.total_play_seconds // game.launch_count if game.launch_count else 0
             average_text = format_duration(average_seconds) if game.launch_count else "Never"
@@ -6636,9 +7478,10 @@ class MainWindow(QMainWindow):
 
         self.selected_game.favorite = not self.selected_game.favorite
         save_games(self.games)
-        self.update_favorite_button()
         self.update_details_panel()
         self.refresh_library_view()
+        action = "Added" if self.selected_game.favorite else "Removed"
+        self.log_activity(f"{action} {self.selected_game.title} {'to' if self.selected_game.favorite else 'from'} Favorites", "♥")
 
     def launch_selected_game(self) -> None:
         if self.selected_game is None:
@@ -6694,49 +7537,83 @@ class MainWindow(QMainWindow):
         save_games(self.games)
         self.update_details_panel()
         self.refresh_library_view()
+        self.log_activity(f"Launched {self.selected_game.title}", "▶")
 
     def track_play_session(self, game: Game, started_at: datetime, process: subprocess.Popen) -> None:
-        self.set_tracking_active(game)
+        self.set_tracking_active(game, process.pid, started_at)
         self.start_tracking_checkpoint(game, started_at)
         executable_name = Path(game.executable).name
         grace_seconds = int(game.restart_grace_seconds or 10) if game.track_restarts else 0
 
         def wait_for_exit() -> None:
-            process.wait()
-            ended_at = self.wait_for_restart_grace_period(executable_name, grace_seconds)
-            duration_seconds = max(0, int((ended_at - started_at).total_seconds()))
+            try:
+                ended_at, duration_seconds, active_seconds, idle_seconds = self.wait_for_tracked_session(
+                    process.pid,
+                    executable_name,
+                    grace_seconds,
+                    lambda: process.poll() is None,
+                    lambda foreground, elapsed, active: self.play_session_activity_changed.emit(
+                        game, foreground, elapsed, active
+                    ),
+                )
+            except Exception:
+                # Preserve elapsed-time tracking if foreground inspection fails.
+                ended_at = datetime.now()
+                duration_seconds = max(0, int((ended_at - started_at).total_seconds()))
+                active_seconds = duration_seconds
+                idle_seconds = 0
             self.play_session_finished.emit(
                 game,
                 started_at.isoformat(timespec="seconds"),
                 ended_at.isoformat(timespec="seconds"),
                 duration_seconds,
+                active_seconds,
+                idle_seconds,
             )
 
         threading.Thread(target=wait_for_exit, daemon=True).start()
 
     def track_admin_play_session(self, game: Game, started_at: datetime, process_handle: int) -> None:
-        self.set_tracking_active(game)
+        process_id = int(ctypes.windll.kernel32.GetProcessId(process_handle) or 0)
+        self.set_tracking_active(game, process_id, started_at)
         self.start_tracking_checkpoint(game, started_at)
         executable_name = Path(game.executable).name
         grace_seconds = int(game.restart_grace_seconds or 10) if game.track_restarts else 0
 
         def wait_for_exit() -> None:
-            ctypes.windll.kernel32.WaitForSingleObject(process_handle, 0xFFFFFFFF)
-            ctypes.windll.kernel32.CloseHandle(process_handle)
-            ended_at = self.wait_for_restart_grace_period(executable_name, grace_seconds)
-            duration_seconds = max(0, int((ended_at - started_at).total_seconds()))
+            try:
+                ended_at, duration_seconds, active_seconds, idle_seconds = self.wait_for_tracked_session(
+                    process_id,
+                    executable_name,
+                    grace_seconds,
+                    lambda: ctypes.windll.kernel32.WaitForSingleObject(process_handle, 0) == 0x102,
+                    lambda foreground, elapsed, active: self.play_session_activity_changed.emit(
+                        game, foreground, elapsed, active
+                    ),
+                )
+            except Exception:
+                # Keep the existing elapsed-time tracking reliable if Windows
+                # foreground/process inspection fails for this session.
+                ended_at = datetime.now()
+                duration_seconds = max(0, int((ended_at - started_at).total_seconds()))
+                active_seconds = duration_seconds
+                idle_seconds = 0
+            finally:
+                ctypes.windll.kernel32.CloseHandle(process_handle)
             self.play_session_finished.emit(
                 game,
                 started_at.isoformat(timespec="seconds"),
                 ended_at.isoformat(timespec="seconds"),
                 duration_seconds,
+                active_seconds,
+                idle_seconds,
             )
 
         threading.Thread(target=wait_for_exit, daemon=True).start()
 
-    def process_name_running(self, process_name: str) -> bool:
+    def process_ids_running(self, process_name: str) -> set[int]:
         if sys.platform != "win32" or not process_name:
-            return False
+            return set()
 
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
@@ -6749,31 +7626,97 @@ class MainWindow(QMainWindow):
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
+            return set()
+
+        process_ids: set[int] = set()
+        for row in csv.reader(result.stdout.splitlines()):
+            if len(row) >= 2 and Path(row[0]).name.casefold() == Path(process_name).name.casefold():
+                try:
+                    process_ids.add(int(row[1]))
+                except ValueError:
+                    continue
+        return process_ids
+
+    def game_process_is_foreground(self, process_ids: set[int]) -> bool:
+        if sys.platform != "win32":
+            return True
+        if not process_ids:
             return False
 
-        process_marker = f'"{process_name.casefold()}"'
-        return any(
-            line.strip().casefold().startswith(process_marker)
-            for line in result.stdout.splitlines()
-        )
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            foreground_window = user32.GetForegroundWindow()
+            if not foreground_window:
+                return False
+            foreground_process_id = wintypes.DWORD()
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.GetWindowThreadProcessId(foreground_window, ctypes.byref(foreground_process_id))
+            return foreground_process_id.value in process_ids
+        except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+            return False
 
-    def wait_for_restart_grace_period(self, executable_name: str, grace_seconds: int) -> datetime:
+    def wait_for_tracked_session(
+        self,
+        process_id: int,
+        executable_name: str,
+        grace_seconds: int,
+        primary_process_running,
+        activity_callback=None,
+    ) -> tuple[datetime, int, int, int]:
         grace_seconds = max(0, int(grace_seconds or 0))
-        if grace_seconds <= 0:
-            return datetime.now()
+        started_clock = time.monotonic()
+        last_sample = started_clock
+        active_elapsed = 0.0
+        current_process_ids = {process_id} if process_id else set()
+        current_is_active = self.game_process_is_foreground(current_process_ids)
+        if activity_callback is not None:
+            activity_callback(current_is_active, 0, 0)
+        next_process_scan = started_clock + RESTART_TRACKING_POLL_SECONDS
+        grace_deadline: float | None = None
 
-        deadline = time.monotonic() + grace_seconds
-        while time.monotonic() < deadline:
-            if not self.process_name_running(executable_name):
-                time.sleep(RESTART_TRACKING_POLL_SECONDS)
-                continue
+        while True:
+            time.sleep(1)
+            now = time.monotonic()
+            elapsed = max(0.0, now - last_sample)
+            if current_is_active:
+                active_elapsed += elapsed
+            last_sample = now
 
-            # The launched process came back. Keep the same session alive until it fully stops again.
-            while self.process_name_running(executable_name):
-                time.sleep(RESTART_TRACKING_POLL_SECONDS)
-            deadline = time.monotonic() + grace_seconds
+            if primary_process_running():
+                current_process_ids = {process_id} if process_id else set()
+                grace_deadline = None
+            elif grace_seconds <= 0:
+                break
+            else:
+                if current_process_ids == ({process_id} if process_id else set()):
+                    current_process_ids = set()
+                if not current_process_ids and grace_deadline is None:
+                    grace_deadline = now + grace_seconds
+                if now >= next_process_scan:
+                    current_process_ids = self.process_ids_running(executable_name)
+                    next_process_scan = now + RESTART_TRACKING_POLL_SECONDS
+                    if current_process_ids:
+                        grace_deadline = None
+                    elif grace_deadline is None:
+                        grace_deadline = now + grace_seconds
+                if grace_deadline is not None and now >= grace_deadline:
+                    break
 
-        return datetime.now()
+            current_is_active = self.game_process_is_foreground(current_process_ids)
+            if activity_callback is not None:
+                activity_callback(
+                    current_is_active,
+                    max(0, int(now - started_clock)),
+                    max(0, int(round(active_elapsed))),
+                )
+
+        ended_at = datetime.now()
+        duration_seconds = max(0, int(time.monotonic() - started_clock))
+        active_seconds = min(duration_seconds, max(0, int(round(active_elapsed))))
+        idle_seconds = max(0, duration_seconds - active_seconds)
+        return ended_at, duration_seconds, active_seconds, idle_seconds
 
     def finish_play_session(
         self,
@@ -6781,6 +7724,8 @@ class MainWindow(QMainWindow):
         started_at: str,
         ended_at: str,
         duration_seconds: int,
+        active_seconds: int,
+        idle_seconds: int,
     ) -> None:
         if game not in self.games:
             self.stop_tracking_checkpoint(game, started_at)
@@ -6791,6 +7736,8 @@ class MainWindow(QMainWindow):
         self.stop_tracking_checkpoint(game, started_at)
         self.clear_tracking_active(game)
         game.total_play_seconds += duration_seconds
+        game.active_play_seconds += active_seconds
+        game.idle_play_seconds += idle_seconds
         game.launch_count += 1
         if game.play_sessions is None:
             game.play_sessions = []
@@ -6799,14 +7746,19 @@ class MainWindow(QMainWindow):
                 "started_at": started_at,
                 "ended_at": ended_at,
                 "duration_seconds": duration_seconds,
+                "active_seconds": active_seconds,
+                "idle_seconds": idle_seconds,
+                "activity_tracking": "foreground",
             }
         )
         self.focus_playtime_game(game, refresh=False)
+        self.refresh_playtime_tracking_cards()
         self.invalidate_playtime_source_cache()
         save_games(self.games)
         if self.selected_game == game:
             self.update_details_panel()
         self.refresh_library_view()
+        self.log_activity(f"Saved {format_duration(duration_seconds)} play session for {game.title}", "◷")
         self.restore_after_tracking_finished()
 
     def launch_as_admin(self, executable: Path, arguments: str = "", ask: bool = True) -> int | None:
